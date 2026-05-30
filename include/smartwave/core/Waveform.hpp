@@ -1,0 +1,70 @@
+#pragma once
+
+#include "smartwave/core/Signal.hpp"
+#include "smartwave/core/Value.hpp"
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace smartwave {
+
+struct Change {
+    std::uint64_t time = 0;
+    std::uint32_t signal_id = 0;
+    Value value;
+};
+
+struct Interval {
+    std::uint64_t begin_time = 0;
+    std::uint64_t end_time = 0;
+    std::uint32_t signal_id = 0;
+    Value value;
+};
+
+class Waveform {
+public:
+    void set_timescale(std::string text);
+    void add_signal(Signal signal);
+    void add_change(std::uint64_t time, std::string_view symbol, std::string value_text);
+    void finalize();
+
+    const std::string& timescale() const { return timescale_; }
+    std::uint64_t start_time() const { return start_time_; }
+    std::uint64_t end_time() const { return end_time_; }
+    std::uint64_t duration_ticks() const { return end_time_ >= start_time_ ? end_time_ - start_time_ : 0; }
+    std::size_t change_count() const { return change_count_; }
+
+    const std::vector<Signal>& signals() const { return signals_; }
+    const std::vector<std::vector<Change>>& changes_by_signal() const { return changes_by_signal_; }
+
+    const Signal* find_signal(std::string_view path) const;
+    const Signal* signal_by_id(std::uint32_t signal_id) const;
+
+    std::optional<Value> value_at(std::uint32_t signal_id, std::uint64_t time) const;
+    std::vector<std::pair<const Signal*, Value>> snapshot(std::uint64_t time) const;
+    std::vector<Change> changes_of(std::uint32_t signal_id, std::optional<std::uint64_t> begin, std::optional<std::uint64_t> end) const;
+    std::optional<Change> first_change_after(std::uint32_t signal_id, std::uint64_t time) const;
+    std::vector<Interval> intervals(std::uint32_t signal_id, std::optional<std::uint64_t> begin, std::optional<std::uint64_t> end) const;
+    std::vector<Interval> intervals_where(std::uint32_t signal_id, const Value& target, std::optional<std::uint64_t> begin, std::optional<std::uint64_t> end) const;
+    std::vector<const Signal*> changed_between(std::uint64_t begin, std::uint64_t end) const;
+
+private:
+    std::string timescale_ = "1ps";
+    std::uint64_t start_time_ = 0;
+    std::uint64_t end_time_ = 0;
+    bool saw_change_ = false;
+    std::size_t change_count_ = 0;
+
+    std::vector<Signal> signals_;
+    std::vector<std::vector<Change>> changes_by_signal_;
+    std::unordered_map<std::string, std::uint32_t> symbol_to_id_;
+    std::unordered_map<std::string, std::uint32_t> path_to_id_;
+};
+
+bool values_equal(const Value& left, const Value& right);
+
+} // namespace smartwave
