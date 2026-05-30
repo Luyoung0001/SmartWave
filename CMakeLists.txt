@@ -163,6 +163,14 @@ install(FILES LICENSE NOTICE README.md
     DESTINATION ${CMAKE_INSTALL_DOCDIR}
 )
 
+# AI-agent skill: ships next to the binary so users can `cp -r` it into
+# ~/.claude/skills/ to teach any Claude-Code-compatible agent how to use
+# SmartWave without reading the README from scratch.
+install(DIRECTORY .claude/skills/smartwave
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/SmartWave/skill
+    FILES_MATCHING PATTERN "SKILL.md"
+)
+
 enable_testing()
 
 add_executable(smartwave_core_tests

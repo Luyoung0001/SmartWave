@@ -128,6 +128,29 @@ AI agents to query.
 SmartWave is licensed under the Apache License, Version 2.0 — see `LICENSE`.
 Third-party components and their licenses are documented in `NOTICE`.
 
+## AI-agent skill
+
+A self-contained agent skill ships with the project at
+`.claude/skills/smartwave/SKILL.md`. Any Claude-Code-compatible AI agent
+that opens this repository auto-loads it and immediately knows how to use
+SmartWave (bootstrap commands, the 12 SQL building blocks, the canonical
+debug query patterns, error envelope, gotchas).
+
+To enable the skill globally for any project on your machine:
+
+```bash
+# Build + install SmartWave
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+cmake --install build --prefix ~/.local
+
+# Drop the skill into the user-level skills directory
+cp -r ~/.local/share/SmartWave/skill/smartwave ~/.claude/skills/
+```
+
+Now `smartwave` is on `$PATH` (assuming `~/.local/bin` is in `$PATH`) and
+any Claude session anywhere on your machine knows how to drive it.
+
 ## Initial Scope
 
 The first version targets VCD input.
