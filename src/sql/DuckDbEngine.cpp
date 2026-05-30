@@ -57,6 +57,220 @@ void exec_checked(duckdb::Connection& connection, const std::string& sql) {
     }
 }
 
+void register_waveform_macros(duckdb::Connection& connection) {
+    exec_checked(connection, R"sql(
+CREATE OR REPLACE MACRO value_at(signal_name, query_time) AS TABLE
+SELECT
+    CAST(query_time AS UBIGINT) AS time,
+    s.signal_id,
+    s.path,
+    c.value_text,
+    c.value_int,
+    c.has_unknown
+FROM signals s
+JOIN changes c ON c.signal_id = s.signal_id
+WHERE s.path = signal_name
+  AND c.time <= CAST(query_time AS UBIGINT)
+ORDER BY c.time DESC
+LIMIT 1
+)sql");
+
+    exec_checked(connection, R"sql(
+CREATE OR REPLACE MACRO snapshot(query_time) AS TABLE
+WITH ranked AS (
+    SELECT
+        CAST(query_time AS UBIGINT) AS time,
+        s.signal_id,
+        s.path,
+        c.value_text,
+        c.value_int,
+        c.has_unknown,
+        row_number() OVER (PARTITION BY s.signal_id ORDER BY c.time DESC) AS row_num
+    FROM signals s
+    JOIN changes c ON c.signal_id = s.signal_id
+    WHERE c.time <= CAST(query_time AS UBIGINT)
+)
+SELECT time, signal_id, path, value_text, value_int, has_unknown
+FROM ranked
+WHERE row_num = 1
+ORDER BY path
+)sql");
+
+    exec_checked(connection, R"sql(
+CREATE OR REPLACE MACRO changes_of(signal_name, begin_time, end_time) AS TABLE
+SELECT
+    c.time,
+    s.signal_id,
+    s.path,
+    c.value_text,
+    c.value_int,
+    c.has_unknown
+FROM signals s
+JOIN changes c ON c.signal_id = s.signal_id
+WHERE s.path = signal_name
+  AND (begin_time IS NULL OR c.time >= CAST(begin_time AS UBIGINT))
+  AND (end_time IS NULL OR c.time <= CAST(end_time AS UBIGINT))
+ORDER BY c.time
+)sql");
+
+    exec_checked(connection, R"sql(
+CREATE OR REPLACE MACRO first_change_after(signal_name, query_time) AS TABLE
+SELECT
+    c.time,
+    s.signal_id,
+    s.path,
+    c.value_text,
+    c.value_int,
+    c.has_unknown
+FROM signals s
+JOIN changes c ON c.signal_id = s.signal_id
+WHERE s.path = signal_name
+  AND c.time > CAST(query_time AS UBIGINT)
+ORDER BY c.time
+LIMIT 1
+)sql");
+
+    exec_checked(connection, R"sql(
+CREATE OR REPLACE MACRO changed_between(begin_time, end_time) AS TABLE
+SELECT
+    s.signal_id,
+    s.path,
+    s.type,
+    s.width
+FROM signals s
+WHERE EXISTS (
+    SELECT 1
+    FROM changes c
+    WHERE c.signal_id = s.signal_id
+      AND c.time >= CAST(begin_time AS UBIGINT)
+      AND c.time <= CAST(end_time AS UBIGINT)
+)
+ORDER BY s.path
+)sql");
+
+    exec_checked(connection, R"sql(
+CREATE OR REPLACE MACRO intervals(signal_name, begin_time_arg, end_time_arg) AS TABLE
+WITH bounds AS (
+    SELECT
+        COALESCE(CAST(begin_time_arg AS UBIGINT), start_time) AS begin_time,
+        COALESCE(CAST(end_time_arg AS UBIGINT), end_time) AS end_time
+    FROM waveform_info
+    LIMIT 1
+),
+target_signal AS (
+    SELECT signal_id, path
+    FROM signals
+    WHERE path = signal_name
+),
+events AS (
+    SELECT
+        b.begin_time AS event_time,
+        b.end_time AS query_end_time,
+        s.signal_id,
+        s.path,
+        c.value_text,
+        c.value_int,
+        c.has_unknown
+    FROM bounds b
+    JOIN target_signal s ON true
+    JOIN LATERAL (
+        SELECT value_text, value_int, has_unknown
+        FROM changes c
+        WHERE c.signal_id = s.signal_id
+          AND c.time <= b.begin_time
+        ORDER BY c.time DESC
+        LIMIT 1
+    ) c ON true
+    WHERE b.end_time >= b.begin_time
+
+    UNION ALL
+
+    SELECT
+        c.time AS event_time,
+        b.end_time AS query_end_time,
+        s.signal_id,
+        s.path,
+        c.value_text,
+        c.value_int,
+        c.has_unknown
+    FROM bounds b
+    JOIN target_signal s ON true
+    JOIN changes c ON c.signal_id = s.signal_id
+    WHERE b.end_time >= b.begin_time
+      AND c.time > b.begin_time
+      AND c.time <= b.end_time
+),
+interval_rows AS (
+    SELECT
+        event_time AS begin_time,
+        lead(event_time, 1, query_end_time) OVER (ORDER BY event_time) AS end_time,
+        signal_id,
+        path,
+        value_text,
+        value_int,
+        has_unknown
+    FROM events
+)
+SELECT begin_time, end_time, signal_id, path, value_text, value_int, has_unknown
+FROM interval_rows
+ORDER BY begin_time
+)sql");
+
+    exec_checked(connection, R"sql(
+CREATE OR REPLACE MACRO intervals_where(signal_name_arg, target_value_arg, begin_time_arg, end_time_arg) AS TABLE
+SELECT begin_time, end_time, signal_id, path, value_text, value_int, has_unknown
+FROM intervals(signal_name_arg, begin_time_arg, end_time_arg)
+WHERE (
+        value_int IS NOT NULL
+    AND try_cast(target_value_arg AS UBIGINT) IS NOT NULL
+    AND value_int = try_cast(target_value_arg AS UBIGINT)
+)
+   OR lower(value_text) = lower(CAST(target_value_arg AS VARCHAR))
+ORDER BY begin_time
+)sql");
+
+    exec_checked(connection, R"sql(
+CREATE OR REPLACE MACRO edges(signal_name, edge_type, begin_time, end_time) AS TABLE
+WITH signal_changes AS (
+    SELECT
+        c.time,
+        s.signal_id,
+        s.path,
+        lag(c.value_text) OVER (ORDER BY c.time) AS previous_value_text,
+        lag(c.value_int) OVER (ORDER BY c.time) AS previous_value_int,
+        c.value_text,
+        c.value_int,
+        c.has_unknown
+    FROM signals s
+    JOIN changes c ON c.signal_id = s.signal_id
+    WHERE s.path = signal_name
+)
+SELECT
+    time,
+    signal_id,
+    path,
+    previous_value_text,
+    previous_value_int,
+    value_text,
+    value_int,
+    has_unknown
+FROM signal_changes
+WHERE previous_value_text IS NOT NULL
+  AND time >= CAST(begin_time AS UBIGINT)
+  AND time <= CAST(end_time AS UBIGINT)
+  AND (
+      lower(edge_type) = 'any'
+      OR (lower(edge_type) = 'rising' AND previous_value_int = 0 AND value_int = 1)
+      OR (lower(edge_type) = 'falling' AND previous_value_int = 1 AND value_int = 0)
+  )
+  AND (
+      previous_value_int IS DISTINCT FROM value_int
+      OR previous_value_text IS DISTINCT FROM value_text
+  )
+ORDER BY time
+)sql");
+}
+
 std::string result_to_json(duckdb::MaterializedQueryResult& result) {
     std::ostringstream out;
     out << "[";
@@ -209,6 +423,8 @@ public:
             connection_.Rollback();
             throw;
         }
+
+        register_waveform_macros(connection_);
     }
 
     std::string execute_json(const std::string& sql) override {

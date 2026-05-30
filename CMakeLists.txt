@@ -183,3 +183,67 @@ add_test(
 set_tests_properties(cli_sql_waveform_info PROPERTIES
     PASS_REGULAR_EXPRESSION "\"duration_ticks\":30"
 )
+
+add_test(
+    NAME cli_sql_value_at
+    COMMAND smartwave ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/basic.vcd sql "SELECT value_int FROM value_at('tb.state', 12)"
+)
+set_tests_properties(cli_sql_value_at PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"value_int\":5"
+)
+
+add_test(
+    NAME cli_sql_snapshot
+    COMMAND smartwave ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/basic.vcd sql "SELECT count(*) AS n FROM snapshot(15)"
+)
+set_tests_properties(cli_sql_snapshot PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"n\":5"
+)
+
+add_test(
+    NAME cli_sql_changes_of
+    COMMAND smartwave ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/basic.vcd sql "SELECT time, value_int FROM changes_of('tb.state', 0, 30) WHERE time = 20"
+)
+set_tests_properties(cli_sql_changes_of PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"value_int\":3"
+)
+
+add_test(
+    NAME cli_sql_intervals
+    COMMAND smartwave ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/basic.vcd sql "SELECT begin_time, end_time, value_int FROM intervals('tb.state', 0, 30) WHERE begin_time = 10"
+)
+set_tests_properties(cli_sql_intervals PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"end_time\":20"
+)
+
+add_test(
+    NAME cli_sql_intervals_where
+    COMMAND smartwave ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/basic.vcd sql "SELECT begin_time, end_time FROM intervals_where('tb.state', 5, 0, 30) ORDER BY begin_time"
+)
+set_tests_properties(cli_sql_intervals_where PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"begin_time\":25"
+)
+
+add_test(
+    NAME cli_sql_first_change_after
+    COMMAND smartwave ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/basic.vcd sql "SELECT time, value_int FROM first_change_after('tb.state', 20)"
+)
+set_tests_properties(cli_sql_first_change_after PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"time\":25"
+)
+
+add_test(
+    NAME cli_sql_edges
+    COMMAND smartwave ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/basic.vcd sql "SELECT time FROM edges('tb.clk', 'rising', 0, 30) WHERE time = 20"
+)
+set_tests_properties(cli_sql_edges PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"time\":20"
+)
+
+add_test(
+    NAME cli_sql_changed_between
+    COMMAND smartwave ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/basic.vcd sql "SELECT path FROM changed_between(11, 16)"
+)
+set_tests_properties(cli_sql_changed_between PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"path\":\"tb.ready\""
+)
