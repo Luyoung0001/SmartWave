@@ -1,82 +1,222 @@
 #include "smartwave/vcd/VcdParser.hpp"
 
-#include <cctype>
-#include <fstream>
-#include <sstream>
+#include "smartwave/core/Error.hpp"
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <charconv>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace smartwave {
 
 namespace {
 
-std::string join_scope(const std::vector<std::string>& scopes) {
-    std::string out;
-    for (const auto& scope : scopes) {
-        if (!out.empty()) {
-            out += ".";
+class MappedFile {
+public:
+    explicit MappedFile(const std::filesystem::path& path) {
+        fd_ = ::open(path.c_str(), O_RDONLY);
+        if (fd_ < 0) {
+            throw SmartWaveError(
+                ErrorCode::FileNotFound,
+                "cannot open VCD file: " + path.string(),
+                "Check the path and read permissions; only local files are supported.");
         }
-        out += scope;
+        struct stat st {};
+        if (::fstat(fd_, &st) != 0) {
+            ::close(fd_);
+            throw SmartWaveError(
+                ErrorCode::FileNotFound,
+                "cannot stat VCD file: " + path.string(),
+                "Check the path and read permissions; only local files are supported.");
+        }
+        size_ = static_cast<std::size_t>(st.st_size);
+        page_size_ = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+        if (size_ == 0) {
+            data_ = nullptr;
+            return;
+        }
+        void* p = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+        if (p == MAP_FAILED) {
+            ::close(fd_);
+            throw SmartWaveError(
+                ErrorCode::FileNotFound,
+                "cannot mmap VCD file: " + path.string(),
+                "Check the file is a regular file and the system has enough virtual memory.");
+        }
+        data_ = static_cast<const char*>(p);
+        released_end_ = data_;
+        ::madvise(const_cast<char*>(data_), size_, MADV_SEQUENTIAL);
     }
-    return out;
+
+    ~MappedFile() {
+        if (data_ != nullptr) {
+            ::munmap(const_cast<char*>(data_), size_);
+        }
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+    }
+
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+
+    const char* data() const { return data_; }
+    const char* end() const { return data_ + size_; }
+    std::size_t size() const { return size_; }
+    std::size_t page_size() const { return page_size_; }
+
+    // Advise the kernel that pages strictly before `keep_after` are no longer needed,
+    // so they can be evicted from the resident set. Only acts on full-page ranges
+    // so unmap stays aligned.
+    void release_before(const char* keep_after) {
+        if (data_ == nullptr || keep_after <= released_end_) {
+            return;
+        }
+        const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(keep_after);
+        const std::uintptr_t aligned_end = target & ~(page_size_ - 1);
+        const char* new_end = reinterpret_cast<const char*>(aligned_end);
+        if (new_end <= released_end_) {
+            return;
+        }
+        const std::size_t len = static_cast<std::size_t>(new_end - released_end_);
+        ::madvise(const_cast<char*>(released_end_), len, MADV_DONTNEED);
+        released_end_ = new_end;
+    }
+
+private:
+    int fd_ = -1;
+    const char* data_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t page_size_ = 4096;
+    const char* released_end_ = nullptr; // initialised to data_ on first release
+};
+
+inline bool is_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 
-std::string join_body(const std::vector<std::string>& body) {
-    std::string out;
-    for (const auto& item : body) {
-        if (!out.empty()) {
-            out += " ";
-        }
-        out += item;
-    }
-    return out;
-}
+class Tokenizer {
+public:
+    Tokenizer(const char* begin, const char* end) : cursor_(begin), end_(end) {}
 
-std::uint64_t parse_u64(const std::string& text, const std::string& context) {
-    std::size_t pos = 0;
-    const auto value = std::stoull(text, &pos, 0);
-    if (pos != text.size()) {
-        throw std::runtime_error("invalid integer in " + context + ": " + text);
+    // Returns next non-empty token as a view into the mapped buffer.
+    // Returns an empty view at EOF.
+    std::string_view next() {
+        while (cursor_ < end_ && is_ws(*cursor_)) {
+            ++cursor_;
+        }
+        if (cursor_ >= end_) {
+            return {};
+        }
+        const char* token_begin = cursor_;
+        while (cursor_ < end_ && !is_ws(*cursor_)) {
+            ++cursor_;
+        }
+        return std::string_view(token_begin, static_cast<std::size_t>(cursor_ - token_begin));
+    }
+
+    bool eof() const {
+        const char* p = cursor_;
+        while (p < end_ && is_ws(*p)) {
+            ++p;
+        }
+        return p >= end_;
+    }
+
+    const char* cursor() const { return cursor_; }
+
+private:
+    const char* cursor_;
+    const char* end_;
+};
+
+std::uint64_t parse_u64(std::string_view text, const char* context) {
+    std::uint64_t value = 0;
+    auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size()) {
+        throw SmartWaveError(
+            ErrorCode::VcdParseError,
+            std::string("invalid integer in ") + context + ": " + std::string(text),
+            "Check that the VCD was written by a compliant simulator; SmartWave expects standard IEEE 1364 syntax.");
     }
     return value;
 }
 
-bool is_data_keyword(const std::string& token) {
-    return token == "$dumpvars" || token == "$dumpall" || token == "$dumpon" ||
-           token == "$dumpoff" || token == "$end";
+std::string join_with_space(const std::vector<std::string_view>& parts) {
+    std::size_t total = 0;
+    for (const auto& p : parts) {
+        if (total > 0) ++total;
+        total += p.size();
+    }
+    std::string out;
+    out.reserve(total);
+    for (const auto& p : parts) {
+        if (!out.empty()) out.push_back(' ');
+        out.append(p.data(), p.size());
+    }
+    return out;
+}
+
+std::string join_scope(const std::vector<std::string>& scopes) {
+    std::size_t total = 0;
+    for (const auto& s : scopes) {
+        if (total > 0) ++total;
+        total += s.size();
+    }
+    std::string out;
+    out.reserve(total);
+    for (const auto& s : scopes) {
+        if (!out.empty()) out.push_back('.');
+        out.append(s);
+    }
+    return out;
+}
+
+inline bool sv_equal(std::string_view a, const char* b) {
+    return a.size() == std::strlen(b) && std::memcmp(a.data(), b, a.size()) == 0;
+}
+
+inline bool is_data_keyword(std::string_view token) {
+    return sv_equal(token, "$dumpvars") || sv_equal(token, "$dumpall") ||
+           sv_equal(token, "$dumpon") || sv_equal(token, "$dumpoff") ||
+           sv_equal(token, "$end");
 }
 
 } // namespace
 
 Waveform VcdParser::parse(const std::filesystem::path& path) const {
-    std::ifstream input(path);
-    if (!input) {
-        throw std::runtime_error("cannot open VCD file: " + path.string());
-    }
+    MappedFile file(path);
+    Tokenizer tok(file.data(), file.end());
 
     Waveform waveform;
     std::vector<std::string> scopes;
     std::string current_keyword;
-    std::vector<std::string> body;
+    std::vector<std::string_view> body;
     bool in_header = true;
     std::uint64_t current_time = 0;
 
     auto finish_header_section = [&]() {
         if (current_keyword == "$timescale") {
-            waveform.set_timescale(join_body(body));
+            waveform.set_timescale(join_with_space(body));
         } else if (current_keyword == "$scope" && body.size() >= 2) {
-            scopes.push_back(body[1]);
+            scopes.emplace_back(body[1]);
         } else if (current_keyword == "$upscope") {
             if (!scopes.empty()) {
                 scopes.pop_back();
             }
         } else if (current_keyword == "$var" && body.size() >= 4) {
             Signal signal;
-            signal.type = body[0];
+            signal.type.assign(body[0]);
             signal.width = static_cast<std::uint32_t>(parse_u64(body[1], "$var width"));
-            signal.symbol = body[2];
-            signal.name = body[3];
+            signal.symbol.assign(body[2]);
+            signal.name.assign(body[3]);
             signal.scope = join_scope(scopes);
             signal.path = signal.scope.empty() ? signal.name : signal.scope + "." + signal.name;
             waveform.add_signal(std::move(signal));
@@ -87,40 +227,28 @@ Waveform VcdParser::parse(const std::filesystem::path& path) const {
         body.clear();
     };
 
-    auto consume_data_token = [&](const std::string& token, std::istream& stream) {
-        if (token.empty() || is_data_keyword(token)) {
-            return;
+    while (true) {
+        // Release pages well behind the current cursor so resident set stays small.
+        constexpr std::size_t kKeepResident = 16 * 1024 * 1024;
+        const char* cur = tok.cursor();
+        if (cur - file.data() > static_cast<std::ptrdiff_t>(kKeepResident)) {
+            file.release_before(cur - kKeepResident);
         }
-        if (token[0] == '#') {
-            current_time = parse_u64(token.substr(1), "timestamp");
-            return;
-        }
-        const char first = token[0];
-        if (first == '0' || first == '1' || first == 'x' || first == 'X' || first == 'z' || first == 'Z') {
-            waveform.add_change(current_time, std::string_view(token).substr(1), std::string(1, first));
-            return;
-        }
-        if (first == 'b' || first == 'B') {
-            std::string symbol;
-            if (!(stream >> symbol)) {
-                return;
-            }
-            waveform.add_change(current_time, symbol, token.substr(1));
-            return;
-        }
-    };
 
-    std::string token;
-    while (input >> token) {
+        std::string_view token = tok.next();
+        if (token.empty()) {
+            break;
+        }
+
         if (in_header) {
             if (current_keyword.empty()) {
-                if (!token.empty() && token[0] == '$') {
-                    current_keyword = token;
+                if (token.front() == '$') {
+                    current_keyword.assign(token);
                     body.clear();
                 }
                 continue;
             }
-            if (token == "$end") {
+            if (sv_equal(token, "$end")) {
                 finish_header_section();
             } else {
                 body.push_back(token);
@@ -128,7 +256,57 @@ Waveform VcdParser::parse(const std::filesystem::path& path) const {
             continue;
         }
 
-        consume_data_token(token, input);
+        // Data section.
+        if (sv_equal(token, "$comment")) {
+            // Skip everything up to and including the next $end. Comment bodies
+            // are arbitrary text and may include byte sequences that would
+            // otherwise be parsed as value changes.
+            while (true) {
+                std::string_view t = tok.next();
+                if (t.empty() || sv_equal(t, "$end")) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (is_data_keyword(token)) {
+            continue;
+        }
+        const char first = token.front();
+        if (first == '#') {
+            current_time = parse_u64(token.substr(1), "timestamp");
+            continue;
+        }
+        if (first == '0' || first == '1' || first == 'x' || first == 'X' ||
+            first == 'z' || first == 'Z') {
+            // Scalar change: <value><symbol>
+            std::string_view symbol = token.substr(1);
+            char buf[1] = {first};
+            waveform.add_change(current_time, symbol, std::string_view(buf, 1));
+            continue;
+        }
+        if (first == 'b' || first == 'B') {
+            std::string_view value_text = token.substr(1);
+            std::string_view symbol = tok.next();
+            if (symbol.empty()) {
+                break;
+            }
+            waveform.add_change(current_time, symbol, value_text);
+            continue;
+        }
+        if (first == 'r' || first == 'R' || first == 's' || first == 'S') {
+            // Real ('r') and string ('s') values: <prefix><text> <symbol>.
+            // Store the literal text in Value.text so SQL queries see it via
+            // value_text; value_int is left null (these aren't bit-vector ints).
+            std::string_view value_text = token.substr(1);
+            std::string_view symbol = tok.next();
+            if (symbol.empty()) {
+                break;
+            }
+            waveform.add_change(current_time, symbol, value_text);
+            continue;
+        }
+        // Unknown leading character — fall through silently to mirror the previous parser.
     }
 
     waveform.finalize();

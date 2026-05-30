@@ -24,6 +24,8 @@ public:
         throw std::runtime_error("DuckDB SQL adapter is not built yet; use --schema to inspect the planned SQL interface");
     }
 
+    void set_row_limit(std::uint64_t) override {}
+
 private:
     const Waveform* waveform_ = nullptr;
 };
@@ -31,7 +33,138 @@ private:
 } // namespace
 
 std::string sql_schema_json() {
-    return R"json({"tables":[{"name":"signals","columns":[{"name":"signal_id","type":"INTEGER"},{"name":"path","type":"TEXT"},{"name":"name","type":"TEXT"},{"name":"scope","type":"TEXT"},{"name":"width","type":"INTEGER"},{"name":"type","type":"TEXT"}]},{"name":"changes","columns":[{"name":"signal_id","type":"INTEGER"},{"name":"time","type":"INTEGER"},{"name":"value_text","type":"TEXT"},{"name":"value_int","type":"BIGINT"},{"name":"has_unknown","type":"BOOLEAN"}]},{"name":"waveform_info","columns":[{"name":"timescale","type":"TEXT"},{"name":"start_time","type":"INTEGER"},{"name":"end_time","type":"INTEGER"},{"name":"duration_ticks","type":"INTEGER"},{"name":"signal_count","type":"INTEGER"},{"name":"change_count","type":"INTEGER"}]}],"functions":[{"name":"value_at","signature":"value_at(signal TEXT, time INTEGER)"},{"name":"snapshot","signature":"snapshot(time INTEGER)"},{"name":"changes_of","signature":"changes_of(signal TEXT, begin_time INTEGER, end_time INTEGER)"},{"name":"intervals","signature":"intervals(signal TEXT, begin_time INTEGER, end_time INTEGER)"},{"name":"intervals_where","signature":"intervals_where(signal TEXT, value ANY, begin_time INTEGER, end_time INTEGER)"},{"name":"first_change_after","signature":"first_change_after(signal TEXT, time INTEGER)"},{"name":"edges","signature":"edges(signal TEXT, edge_type TEXT, begin_time INTEGER, end_time INTEGER)"},{"name":"changed_between","signature":"changed_between(begin_time INTEGER, end_time INTEGER)"}]})json";
+    return R"json({
+"tables":[
+  {"name":"signals","columns":[
+    {"name":"signal_id","type":"INTEGER"},
+    {"name":"path","type":"TEXT"},
+    {"name":"name","type":"TEXT"},
+    {"name":"scope","type":"TEXT"},
+    {"name":"width","type":"INTEGER"},
+    {"name":"type","type":"TEXT"}
+  ]},
+  {"name":"waveform_info","columns":[
+    {"name":"timescale","type":"TEXT"},
+    {"name":"start_time","type":"UBIGINT"},
+    {"name":"end_time","type":"UBIGINT"},
+    {"name":"duration_ticks","type":"UBIGINT"},
+    {"name":"signal_count","type":"UBIGINT"},
+    {"name":"change_count","type":"UBIGINT"}
+  ]}
+],
+"table_functions":[
+  {"name":"value_at","signature":"value_at(signal VARCHAR, time BIGINT)","returns":[
+    {"name":"time","type":"UBIGINT"},
+    {"name":"signal_id","type":"UINTEGER"},
+    {"name":"path","type":"VARCHAR"},
+    {"name":"value_text","type":"VARCHAR"},
+    {"name":"value_int","type":"UBIGINT"},
+    {"name":"has_unknown","type":"BOOLEAN"}
+  ]},
+  {"name":"first_change_after","signature":"first_change_after(signal VARCHAR, time BIGINT)","returns":[
+    {"name":"time","type":"UBIGINT"},
+    {"name":"signal_id","type":"UINTEGER"},
+    {"name":"path","type":"VARCHAR"},
+    {"name":"value_text","type":"VARCHAR"},
+    {"name":"value_int","type":"UBIGINT"},
+    {"name":"has_unknown","type":"BOOLEAN"}
+  ]},
+  {"name":"changes_of","signature":"changes_of(signal VARCHAR, begin_time BIGINT, end_time BIGINT)","returns":[
+    {"name":"time","type":"UBIGINT"},
+    {"name":"signal_id","type":"UINTEGER"},
+    {"name":"path","type":"VARCHAR"},
+    {"name":"value_text","type":"VARCHAR"},
+    {"name":"value_int","type":"UBIGINT"},
+    {"name":"has_unknown","type":"BOOLEAN"}
+  ]},
+  {"name":"snapshot","signature":"snapshot(time BIGINT)","returns":[
+    {"name":"time","type":"UBIGINT"},
+    {"name":"signal_id","type":"UINTEGER"},
+    {"name":"path","type":"VARCHAR"},
+    {"name":"value_text","type":"VARCHAR"},
+    {"name":"value_int","type":"UBIGINT"},
+    {"name":"has_unknown","type":"BOOLEAN"}
+  ]},
+  {"name":"intervals","signature":"intervals(signal VARCHAR, begin_time BIGINT, end_time BIGINT)","returns":[
+    {"name":"begin_time","type":"UBIGINT"},
+    {"name":"end_time","type":"UBIGINT"},
+    {"name":"signal_id","type":"UINTEGER"},
+    {"name":"path","type":"VARCHAR"},
+    {"name":"value_text","type":"VARCHAR"},
+    {"name":"value_int","type":"UBIGINT"},
+    {"name":"has_unknown","type":"BOOLEAN"}
+  ]},
+  {"name":"intervals_where","signature":"intervals_where(signal VARCHAR, target ANY, begin_time BIGINT, end_time BIGINT)","returns":[
+    {"name":"begin_time","type":"UBIGINT"},
+    {"name":"end_time","type":"UBIGINT"},
+    {"name":"signal_id","type":"UINTEGER"},
+    {"name":"path","type":"VARCHAR"},
+    {"name":"value_text","type":"VARCHAR"},
+    {"name":"value_int","type":"UBIGINT"},
+    {"name":"has_unknown","type":"BOOLEAN"}
+  ]},
+  {"name":"changed_between","signature":"changed_between(begin_time BIGINT, end_time BIGINT)","returns":[
+    {"name":"signal_id","type":"UINTEGER"},
+    {"name":"path","type":"VARCHAR"},
+    {"name":"type","type":"VARCHAR"},
+    {"name":"width","type":"UINTEGER"}
+  ]},
+  {"name":"edges","signature":"edges(signal VARCHAR, edge_type VARCHAR, begin_time BIGINT, end_time BIGINT)","returns":[
+    {"name":"time","type":"UBIGINT"},
+    {"name":"signal_id","type":"UINTEGER"},
+    {"name":"path","type":"VARCHAR"},
+    {"name":"previous_value_text","type":"VARCHAR"},
+    {"name":"previous_value_int","type":"UBIGINT"},
+    {"name":"value_text","type":"VARCHAR"},
+    {"name":"value_int","type":"UBIGINT"},
+    {"name":"has_unknown","type":"BOOLEAN"}
+  ]},
+  {"name":"sample_on","signature":"sample_on(trigger VARCHAR, edge_type VARCHAR, target VARCHAR, begin_time BIGINT, end_time BIGINT)","returns":[
+    {"name":"time","type":"UBIGINT"},
+    {"name":"signal_id","type":"UINTEGER"},
+    {"name":"path","type":"VARCHAR"},
+    {"name":"value_text","type":"VARCHAR"},
+    {"name":"value_int","type":"UBIGINT"},
+    {"name":"has_unknown","type":"BOOLEAN"}
+  ],"description":"For every rising/falling/any edge of `trigger` in [begin_time,end_time], emit the value of `target` at that time. Use this when you would otherwise want value_at(target, edge.time) inside a LATERAL join (which DuckDB does not allow with table functions)."},
+  {"name":"search_intervals","signature":"search_intervals(predicate VARCHAR, begin_time BIGINT, end_time BIGINT)","returns":[
+    {"name":"begin_time","type":"UBIGINT"},
+    {"name":"end_time","type":"UBIGINT"}
+  ],"description":"Find every time window in [begin_time,end_time] where the predicate holds. Predicate grammar (case-insensitive AND, no OR/parens): PATH ('=' | '!=') LITERAL ['AND' PATH ('=' | '!=') LITERAL]*. Literals are decimal, 0x... (hex), 0b... (binary), or 'x'/'z' (single bit). Example: search_intervals('tb.valid = 1 AND tb.ready = 1', 0, NULL)."}
+],
+"response_format":{
+  "shape":"{\"columns\":[{name,type}],\"rows\":[...],\"row_count\":N,\"truncated\":bool}",
+  "default_row_limit":10000,
+  "row_limit_flag":"--limit N (CLI)"
+},
+"constraints":[
+  "read-only: only SELECT and EXPLAIN statements are accepted",
+  "single statement per request: multi-statement input is rejected",
+  "rows beyond the row limit are dropped and truncated=true is reported",
+  "signal paths are exact match; case-sensitive",
+  "value_int is null when has_unknown=true or width > 64 with non-fitting value"
+],
+"notes":[
+  "value_text is reconstructed on demand from packed storage; emitting full bus values for every change can be expensive — prefer aggregations",
+  "edges treats two values as different by their bit pattern (rising/falling require width=1 or 0/1 int values)",
+  "intervals_where matches by integer when both sides have value_int, otherwise by literal text"
+],
+"errors":{
+  "shape":"On any failure the CLI returns {\"error\":{\"code\":...,\"message\":...,\"hint\":...}} on stdout with exit code 1. On success it returns the response_format object with exit code 0.",
+  "codes":[
+    {"code":"USAGE_ERROR","when":"argv shape is wrong (missing arg, unknown flag)"},
+    {"code":"FILE_NOT_FOUND","when":"VCD file cannot be opened, stat'd, or mmap'd"},
+    {"code":"VCD_PARSE_ERROR","when":"VCD content is malformed (e.g. non-numeric width)"},
+    {"code":"SIGNAL_NOT_FOUND","when":"a referenced signal path does not exist; emitted from both native CLI and SQL paths"},
+    {"code":"SQL_PARSE_ERROR","when":"DuckDB could not parse the SQL text"},
+    {"code":"SQL_MULTI_STATEMENT","when":"SQL guard: more than one statement was submitted"},
+    {"code":"SQL_WRITE_REJECTED","when":"SQL guard: a non-SELECT/EXPLAIN statement (DROP, INSERT, ALTER, …) was submitted"},
+    {"code":"SQL_PREDICATE_ERROR","when":"search_intervals(): the predicate string was malformed"},
+    {"code":"SQL_EXECUTION_ERROR","when":"DuckDB raised an error while running an otherwise-valid SELECT/EXPLAIN"},
+    {"code":"INTERNAL_ERROR","when":"unexpected exception; please report"}
+  ]
+}
+})json";
 }
 
 std::unique_ptr<SqlEngine> make_sql_engine() {

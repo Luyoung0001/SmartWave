@@ -1,9 +1,13 @@
 #include "smartwave/cli/Cli.hpp"
 
+#include "smartwave/core/Error.hpp"
 #include "smartwave/core/Waveform.hpp"
+#include "smartwave/fst/FstParser.hpp"
 #include "smartwave/sql/SqlEngine.hpp"
 #include "smartwave/vcd/VcdParser.hpp"
 
+#include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -28,14 +32,17 @@ void print_usage() {
         << "  smartwave <file.vcd> first-change-after <signal.path> <time>\n"
         << "  smartwave <file.vcd> changed-between <begin> <end>\n"
         << "  smartwave <file.vcd> --schema\n"
-        << "  smartwave <file.vcd> sql <query>\n";
+        << "  smartwave <file.vcd> sql <query> [--limit N]\n";
 }
 
 std::uint64_t parse_time_arg(const std::string& text) {
     std::size_t pos = 0;
     const auto value = std::stoull(text, &pos, 0);
     if (pos != text.size()) {
-        throw std::runtime_error("invalid integer time: " + text);
+        throw SmartWaveError(
+            ErrorCode::UsageError,
+            "invalid integer time: " + text,
+            "Time arguments must be unsigned 64-bit integers in decimal, hex (0x...), or octal.");
     }
     return value;
 }
@@ -93,7 +100,7 @@ void print_json_u64_field(const char* name, std::uint64_t value, bool trailing =
 }
 
 void print_value_fields(const Value& value, bool trailing = false) {
-    print_json_string_field("value_text", value.text);
+    print_json_string_field("value_text", text_of(value));
     if (value.int_value.has_value()) {
         std::cout << "\"value_int\":" << *value.int_value << ",";
     } else {
@@ -108,7 +115,10 @@ void print_value_fields(const Value& value, bool trailing = false) {
 const Signal& require_signal(const Waveform& waveform, const std::string& path) {
     const auto* signal = waveform.find_signal(path);
     if (signal == nullptr) {
-        throw std::runtime_error("signal not found: " + path);
+        throw SmartWaveError(
+            ErrorCode::SignalNotFound,
+            "signal not found: " + path,
+            "List signals with: smartwave <file.vcd> sql \"SELECT path FROM signals ORDER BY path\".");
     }
     return *signal;
 }
@@ -299,8 +309,25 @@ void cmd_changed_between(const Waveform& waveform, std::uint64_t begin, std::uin
     std::cout << "]\n";
 }
 
-void cmd_sql(const Waveform& waveform, const std::string& sql) {
+// Pick a parser by file extension first; fall back to magic-byte sniffing for
+// files without a useful extension. The FST writer always begins with a 7-byte
+// header section header (block type 0 followed by a 64-bit big-endian length);
+// the simplest reliable check is the GTKWave magic at offset ~0x100 — but
+// extension matching is enough for the AI/CLI path and avoids a stat call.
+Waveform parse_waveform(const std::filesystem::path& file) {
+    auto ext = file.extension().string();
+    for (auto& ch : ext) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (ext == ".fst") {
+        return FstParser{}.parse(file);
+    }
+    return VcdParser{}.parse(file);
+}
+
+void cmd_sql(const Waveform& waveform, const std::string& sql, std::uint64_t row_limit) {
     auto engine = make_sql_engine();
+    engine->set_row_limit(row_limit);
     engine->attach_waveform(waveform);
     std::cout << engine->execute_json(sql) << "\n";
 }
@@ -330,7 +357,7 @@ int run_cli(int argc, char** argv) {
             return 0;
         }
 
-        const auto waveform = VcdParser{}.parse(file);
+        const auto waveform = parse_waveform(file);
 
         if (command == "info") {
             cmd_info(waveform);
@@ -338,32 +365,44 @@ int run_cli(int argc, char** argv) {
             cmd_list(waveform);
         } else if (command == "value-at") {
             if (argc < 5) {
-                throw std::runtime_error("value-at requires <signal.path> <time>");
+                throw SmartWaveError(ErrorCode::UsageError,
+                    "value-at requires <signal.path> <time>",
+                    "Example: smartwave file.vcd value-at tb.state 100");
             }
             cmd_value_at(waveform, argv[3], parse_time_arg(argv[4]));
         } else if (command == "snapshot") {
             if (argc < 4) {
-                throw std::runtime_error("snapshot requires <time>");
+                throw SmartWaveError(ErrorCode::UsageError,
+                    "snapshot requires <time>",
+                    "Example: smartwave file.vcd snapshot 100");
             }
             cmd_snapshot(waveform, parse_time_arg(argv[3]));
         } else if (command == "changes") {
             if (argc < 4) {
-                throw std::runtime_error("changes requires <signal.path> [begin] [end]");
+                throw SmartWaveError(ErrorCode::UsageError,
+                    "changes requires <signal.path> [begin] [end]",
+                    "Example: smartwave file.vcd changes tb.state 0 1000");
             }
             cmd_changes(waveform, argv[3], optional_time_arg(argc, argv, 4), optional_time_arg(argc, argv, 5));
         } else if (command == "intervals") {
             if (argc < 4) {
-                throw std::runtime_error("intervals requires <signal.path> [begin] [end]");
+                throw SmartWaveError(ErrorCode::UsageError,
+                    "intervals requires <signal.path> [begin] [end]",
+                    "Example: smartwave file.vcd intervals tb.state 0 1000");
             }
             cmd_intervals(waveform, argv[3], optional_time_arg(argc, argv, 4), optional_time_arg(argc, argv, 5));
         } else if (command == "intervals-where") {
             if (argc < 5) {
-                throw std::runtime_error("intervals-where requires <signal.path> <value> [begin] [end]");
+                throw SmartWaveError(ErrorCode::UsageError,
+                    "intervals-where requires <signal.path> <value> [begin] [end]",
+                    "Example: smartwave file.vcd intervals-where tb.state 5 0 1000");
             }
             cmd_intervals_where(waveform, argv[3], argv[4], optional_time_arg(argc, argv, 5), optional_time_arg(argc, argv, 6));
         } else if (command == "first-change-after") {
             if (argc < 5) {
-                throw std::runtime_error("first-change-after requires <signal.path> <time>");
+                throw SmartWaveError(ErrorCode::UsageError,
+                    "first-change-after requires <signal.path> <time>",
+                    "Example: smartwave file.vcd first-change-after tb.state 100");
             }
             cmd_first_change_after(waveform, argv[3], parse_time_arg(argv[4]));
         } else if (command == "changed-between") {
@@ -373,14 +412,48 @@ int run_cli(int argc, char** argv) {
             cmd_changed_between(waveform, parse_time_arg(argv[3]), parse_time_arg(argv[4]));
         } else if (command == "sql") {
             if (argc < 4) {
-                throw std::runtime_error("sql requires <query>");
+                throw SmartWaveError(ErrorCode::UsageError,
+                    "sql requires <query>",
+                    "Example: smartwave file.vcd sql \"SELECT path FROM signals\"");
             }
-            cmd_sql(waveform, argv[3]);
+            std::uint64_t row_limit = kDefaultSqlRowLimit;
+            for (int i = 4; i < argc; ++i) {
+                const std::string flag = argv[i];
+                if (flag == "--limit") {
+                    if (i + 1 >= argc) {
+                        throw SmartWaveError(ErrorCode::UsageError,
+                            "--limit requires a numeric value",
+                            "Example: --limit 5000");
+                    }
+                    row_limit = static_cast<std::uint64_t>(parse_time_arg(argv[i + 1]));
+                    ++i;
+                } else {
+                    throw SmartWaveError(ErrorCode::UsageError,
+                        "unknown sql option: " + flag,
+                        "Supported flags: --limit N");
+                }
+            }
+            if (const char* env = std::getenv("SMARTWAVE_ROW_LIMIT")) {
+                if (row_limit == kDefaultSqlRowLimit) {
+                    row_limit = static_cast<std::uint64_t>(parse_time_arg(env));
+                }
+            }
+            cmd_sql(waveform, argv[3], row_limit);
         } else {
-            throw std::runtime_error("unknown command: " + command);
+            throw SmartWaveError(ErrorCode::UsageError,
+                "unknown command: " + command,
+                "Run smartwave --help for the list of commands.");
         }
+    } catch (const SmartWaveError& error) {
+        std::cout << "{\"error\":{\"code\":\""
+                  << error_code_name(error.code()) << "\","
+                  << "\"message\":\"" << json_escape(error.message()) << "\","
+                  << "\"hint\":\"" << json_escape(error.hint()) << "\"}}\n";
+        return 1;
     } catch (const std::exception& error) {
-        std::cerr << "Error: " << error.what() << "\n";
+        std::cout << "{\"error\":{\"code\":\"INTERNAL_ERROR\","
+                  << "\"message\":\"" << json_escape(error.what()) << "\","
+                  << "\"hint\":\"This is unexpected; please file a bug with the failing command.\"}}\n";
         return 1;
     }
 

@@ -11,6 +11,100 @@ The core idea is simple:
 - SQL handles filtering, sorting, joining, grouping, limiting, and projection.
 - AI tools talk to SmartWave through read-only SQL and receive JSON results.
 
+## Status (v0.1)
+
+What works today:
+
+- VCD parsing of scalar (`0/1/x/z`), vector (`b...`), real (`r...`) and string
+  (`s...`) value changes via mmap + sliding-window release. `$comment` blocks
+  in the data section are skipped safely.
+- FST input via the vendored GTKWave libfst (`*.fst` files auto-detected by
+  extension). Parsed Waveform is identical between VCD and FST round-trips.
+- Cross-simulator dialect coverage: vendored fixtures from Verilator and
+  Icarus iverilog under `tests/fixtures/dialects/`.
+- DuckDB-backed read-only SQL with the schema below; multi-statement and
+  non-SELECT/EXPLAIN input is rejected with `code: SQL_WRITE_REJECTED` or
+  `SQL_MULTI_STATEMENT`.
+- Eight C++ table functions (`value_at`, `first_change_after`, `changes_of`,
+  `snapshot`, `intervals`, `intervals_where`, `changed_between`, `edges`),
+  plus `sample_on(trigger, edge_type, target, begin, end)` for synchronous
+  cross-signal sampling and `search_intervals(predicate, begin, end)` for
+  multi-signal interval search via a tiny equality-only predicate language
+  (e.g. `'tb.valid = 1 AND tb.ready = 1'`). These two work around DuckDB's
+  "table functions cannot take column references" limitation so AI agents
+  can express the bread-and-butter waveform questions in one bound call.
+- Per-query row cap (`--limit N`, default 10000) with `truncated=true` surfaced
+  to the caller.
+- Packed-byte storage for wide-bus values; 8192-bit payloads cost ~1 KB each.
+- Structured JSON errors on every failure path: `{error:{code,message,hint}}`,
+  with stable codes documented in `--schema`.
+- Linux x86_64 build (`cmake --build build`).
+
+What is **not** done yet:
+
+- WLF, GHW, FSDB input. VCD and FST only.
+- Multi-platform builds — Linux only by design.
+- Glob / regex signal lookup; only exact paths.
+- Vector-aware `edges` (only width-1 or 0/1 ints fire rising/falling).
+- Sub-query expressions (`signal[31:24]`, masks, multi-signal correlation).
+- Streaming for files larger than RAM.
+
+## Build & test
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+## Quick examples
+
+```bash
+# Inspect schema, table functions, and constraints
+smartwave --schema
+
+# Native CLI commands
+smartwave sim.vcd info
+smartwave sim.vcd value-at tb.state 100000
+smartwave sim.vcd snapshot 100000
+
+# SQL queries (default LIMIT 10000)
+smartwave sim.vcd sql "SELECT path FROM signals ORDER BY path"
+smartwave sim.vcd sql "SELECT * FROM value_at('tb.state', 100000)"
+smartwave sim.vcd sql "SELECT count(*) FROM intervals_where('tb.valid', 1, 0, NULL)" --limit 5000
+```
+
+## Performance (Release build, single thread)
+
+Per query, on Verilator-generated VCDs with 16 signals (8 of which are 8192-bit
+buses). Wall clock includes parse + query + JSON formatting:
+
+| size  | parse + query | RSS    |
+|-------|---------------|--------|
+| 10MB  | 0.03s         | 35MB   |
+| 100MB | 0.15s         | 48MB   |
+| 1GB   | 1.4s          | 178MB  |
+| 2GB   | 2.8s          | 325MB  |
+
+The bottleneck is the VCD parser (mmap + tokenizer); DuckDB / SQL execution
+adds < 100ms even on the 2GB workload.
+
+## Response format
+
+Every `sql` invocation returns a JSON object:
+
+```json
+{
+  "columns": [{"name":"path","type":"VARCHAR"}],
+  "rows":    [{"path":"tb.state"}],
+  "row_count": 1,
+  "truncated": false
+}
+```
+
+`truncated=true` indicates the row cap (`--limit N` or
+`SMARTWAVE_ROW_LIMIT`) was hit and additional rows were dropped.
+
 ## Goals
 
 SmartWave aims to answer common waveform questions directly:
@@ -28,6 +122,11 @@ SmartWave aims to answer common waveform questions directly:
 SmartWave is not intended to replace GUI waveform viewers for visual inspection.
 It is intended to make waveform data fast, scriptable, indexable, and easy for
 AI agents to query.
+
+## License
+
+SmartWave is licensed under the Apache License, Version 2.0 — see `LICENSE`.
+Third-party components and their licenses are documented in `NOTICE`.
 
 ## Initial Scope
 
@@ -81,28 +180,18 @@ FROM signals
 ORDER BY path;
 ```
 
-#### `changes`
+#### `changes` (replaced by `changes_of()`)
 
-One row per value-change event.
-
-```sql
-changes(
-  signal_id INTEGER,
-  time INTEGER,
-  value_text TEXT,
-  value_int BIGINT,
-  has_unknown BOOLEAN
-);
-```
-
-Example:
+Earlier drafts of this README described a `changes` table with one row per
+event. The current build does **not** materialize a `changes` table in DuckDB
+— with millions of value changes, importing them all costs gigabytes of memory
+and minutes of latency. Instead, `changes_of(signal, begin_time, end_time)` is
+a C++ table function that streams events directly out of the in-memory
+waveform; see *Core Waveform Functions* below.
 
 ```sql
-SELECT c.time, s.path, c.value_text
-FROM changes c
-JOIN signals s ON s.signal_id = c.signal_id
-WHERE s.path = 'tb.state'
-ORDER BY c.time;
+SELECT time, value_text
+FROM changes_of('tb.state', 0, NULL);
 ```
 
 #### `waveform_info`

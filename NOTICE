@@ -1,0 +1,25 @@
+SmartWave
+Copyright 2026 SmartWave contributors
+
+This product includes software developed by third parties:
+
+- DuckDB (https://duckdb.org/), used as an embedded SQL engine.
+  Licensed under the MIT License.
+  Source: https://github.com/duckdb/duckdb
+  Distributed at runtime as libduckdb.so via the SmartWave install target.
+
+- GTKWave libfst, vendored under third_party/fst/.
+  Copyright (c) 2009-2023 Tony Bybell.
+  Licensed under the MIT License (see file headers in third_party/fst/).
+  Source: https://github.com/gtkwave/gtkwave
+
+- LZ4 (third_party/fst/lz4.{c,h}) by Yann Collet.
+  Licensed under the BSD 2-Clause License.
+  Source: https://github.com/lz4/lz4
+
+- FastLZ (third_party/fst/fastlz.{c,h}) by Ariya Hidayat.
+  Licensed under the MIT License.
+  Source: https://github.com/ariya/FastLZ
+
+- zlib (system library) by Jean-loup Gailly and Mark Adler.
+  Linked dynamically; the zlib license applies to that copy.

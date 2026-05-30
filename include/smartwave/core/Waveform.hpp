@@ -29,7 +29,10 @@ class Waveform {
 public:
     void set_timescale(std::string text);
     void add_signal(Signal signal);
-    void add_change(std::uint64_t time, std::string_view symbol, std::string value_text);
+    void add_change(std::uint64_t time, std::string_view symbol, std::string_view value_text);
+    // Same semantics as add_change but skips the symbol → id lookup. Used by
+    // parsers that already track signal ids natively (e.g. FST handles).
+    void add_change_by_id(std::uint64_t time, std::uint32_t signal_id, std::string_view value_text);
     void finalize();
 
     const std::string& timescale() const { return timescale_; }

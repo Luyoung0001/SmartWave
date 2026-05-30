@@ -8,77 +8,143 @@
 namespace smartwave {
 
 namespace {
-
-bool is_logic_bits(std::string_view text) {
-    if (text.empty()) {
-        return false;
-    }
-    for (char ch : text) {
-        if (ch != '0' && ch != '1' && ch != 'x' && ch != 'X' && ch != 'z' && ch != 'Z') {
-            return false;
-        }
-    }
-    return true;
-}
-
-std::string normalize_logic(std::string text) {
-    for (char& ch : text) {
-        if (ch == 'X') {
-            ch = 'x';
-        } else if (ch == 'Z') {
-            ch = 'z';
-        }
-    }
-    return text;
-}
-
-std::optional<std::uint64_t> parse_binary(std::string_view text) {
-    if (text.empty() || text.size() > 64) {
-        return std::nullopt;
-    }
-    std::uint64_t value = 0;
-    for (char ch : text) {
-        if (ch != '0' && ch != '1') {
-            return std::nullopt;
-        }
-        value = (value << 1U) | static_cast<std::uint64_t>(ch == '1');
-    }
-    return value;
-}
-
 } // namespace
 
-Value make_value(std::string text, std::uint32_t width) {
-    text = normalize_logic(std::move(text));
-
+Value make_value(std::string_view text, std::uint32_t width) {
     Value value;
-    value.text = std::move(text);
-    value.has_unknown = value.text.find('x') != std::string::npos || value.text.find('z') != std::string::npos;
+    value.width = width;
 
-    if (is_logic_bits(value.text)) {
-        if (value.text.size() < width && !value.text.empty()) {
-            const char msb = value.text.front();
-            const char pad = (msb == 'x' || msb == 'z') ? msb : '0';
-            value.text.insert(value.text.begin(), width - value.text.size(), pad);
-        }
-        if (value.text.size() <= width && !value.has_unknown) {
-            value.int_value = parse_binary(value.text);
+    bool has_unknown = false;
+    bool logic_only = !text.empty();
+    for (char ch : text) {
+        if (ch == 'x' || ch == 'X' || ch == 'z' || ch == 'Z') {
+            has_unknown = true;
+        } else if (ch != '0' && ch != '1') {
+            logic_only = false;
         }
     }
 
+    value.has_unknown = has_unknown;
+
+    // Path 1: x/z present — keep literal text (sign-extended to width when shorter).
+    if (has_unknown || !logic_only) {
+        value.text.reserve(text.size());
+        if (logic_only && text.size() < width && !text.empty()) {
+            const char msb = text.front();
+            const char raw_pad = (msb == 'x' || msb == 'X' || msb == 'z' || msb == 'Z') ? msb : '0';
+            const char pad = (raw_pad == 'X') ? 'x' : (raw_pad == 'Z') ? 'z' : raw_pad;
+            value.text.assign(width - text.size(), pad);
+        }
+        for (char ch : text) {
+            value.text.push_back((ch == 'X') ? 'x' : (ch == 'Z') ? 'z' : ch);
+        }
+        return value;
+    }
+
+    // Path 2: pure logic, no x/z. Choose storage by width.
+    if (width <= 64) {
+        // Fits in int_value; text stays empty and is reconstructed on demand.
+        std::uint64_t v = 0;
+        for (char ch : text) {
+            v = (v << 1U) | static_cast<std::uint64_t>(ch == '1');
+        }
+        value.int_value = v;
+        return value;
+    }
+
+    // Wide bus: pack bits as big-endian bytes.
+    const std::size_t n_bytes = static_cast<std::size_t>((width + 7U) / 8U);
+    value.text.assign(n_bytes, '\0');
+    auto* packed = reinterpret_cast<unsigned char*>(value.text.data());
+    const std::uint32_t input_bits = static_cast<std::uint32_t>(text.size());
+    // Right-align: bit (input_bits - 1 - i) of value gets char text[i].
+    // bit p of value (LSB=0) → byte (n_bytes - 1 - p/8), bit p%8.
+    for (std::uint32_t i = 0; i < input_bits; ++i) {
+        if (text[i] == '1') {
+            const std::uint32_t bit_pos = input_bits - 1 - i;
+            const std::size_t byte_idx = n_bytes - 1 - (bit_pos / 8);
+            packed[byte_idx] |= static_cast<unsigned char>(1U << (bit_pos % 8));
+        }
+    }
+
+    // If the value fits in 64 bits, also expose int_value for fast comparisons.
+    bool fits = true;
+    if (n_bytes > 8) {
+        for (std::size_t i = 0; i < n_bytes - 8; ++i) {
+            if (packed[i] != 0) {
+                fits = false;
+                break;
+            }
+        }
+    }
+    if (fits) {
+        std::uint64_t v = 0;
+        const std::size_t lo_start = (n_bytes >= 8) ? n_bytes - 8 : 0;
+        for (std::size_t i = lo_start; i < n_bytes; ++i) {
+            v = (v << 8U) | packed[i];
+        }
+        value.int_value = v;
+    }
+
     return value;
+}
+
+std::string text_of(const Value& value) {
+    if (value.has_unknown) {
+        return value.text;
+    }
+    const std::uint32_t width = value.width == 0
+        ? static_cast<std::uint32_t>(value.text.size() * 8U)
+        : value.width;
+
+    if (width <= 64) {
+        if (!value.int_value.has_value()) {
+            return value.text; // legacy fallthrough
+        }
+        std::string out(width, '0');
+        const std::uint64_t v = *value.int_value;
+        for (std::uint32_t i = 0; i < width; ++i) {
+            if ((v >> i) & 1U) {
+                out[width - 1 - i] = '1';
+            }
+        }
+        return out;
+    }
+
+    // Wide bus: unpack from packed bytes.
+    const auto* packed = reinterpret_cast<const unsigned char*>(value.text.data());
+    const std::size_t n_bytes = value.text.size();
+    std::string out(width, '0');
+    for (std::uint32_t i = 0; i < width; ++i) {
+        const std::uint32_t bit_pos = width - 1 - i;
+        const std::size_t byte_idx_from_low = bit_pos / 8;
+        if (byte_idx_from_low >= n_bytes) {
+            continue;
+        }
+        const std::size_t byte_idx = n_bytes - 1 - byte_idx_from_low;
+        if ((packed[byte_idx] >> (bit_pos % 8)) & 1U) {
+            out[i] = '1';
+        }
+    }
+    return out;
 }
 
 std::string format_value(const Value& value) {
     if (value.has_unknown || !value.int_value.has_value()) {
-        return value.text;
+        return text_of(value);
     }
     return std::to_string(*value.int_value);
 }
 
 bool values_equal(const Value& left, const Value& right) {
+    if (left.has_unknown != right.has_unknown) {
+        return false;
+    }
     if (left.int_value.has_value() && right.int_value.has_value()) {
-        return left.int_value == right.int_value;
+        return *left.int_value == *right.int_value;
+    }
+    if (left.int_value.has_value() != right.int_value.has_value()) {
+        return false;
     }
     return left.text == right.text;
 }
@@ -96,19 +162,24 @@ void Waveform::add_signal(Signal signal) {
     changes_by_signal_.emplace_back();
 }
 
-void Waveform::add_change(std::uint64_t time, std::string_view symbol, std::string value_text) {
+void Waveform::add_change(std::uint64_t time, std::string_view symbol, std::string_view value_text) {
     const auto it = symbol_to_id_.find(std::string(symbol));
     if (it == symbol_to_id_.end()) {
         return;
     }
+    add_change_by_id(time, it->second, value_text);
+}
 
-    const auto signal_id = it->second;
-    const auto& signal = signals_.at(signal_id);
+void Waveform::add_change_by_id(std::uint64_t time, std::uint32_t signal_id, std::string_view value_text) {
+    if (signal_id >= signals_.size()) {
+        return;
+    }
+    const auto& signal = signals_[signal_id];
     Change change;
     change.time = time;
     change.signal_id = signal_id;
-    change.value = make_value(std::move(value_text), signal.width);
-    changes_by_signal_.at(signal_id).push_back(std::move(change));
+    change.value = make_value(value_text, signal.width);
+    changes_by_signal_[signal_id].push_back(std::move(change));
 
     if (!saw_change_) {
         start_time_ = time;
