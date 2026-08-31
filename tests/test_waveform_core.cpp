@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <string>
+#include <utility>
 
 namespace {
 
@@ -23,6 +25,50 @@ std::uint64_t require_int(const std::optional<smartwave::Value>& value) {
 
 int main(int argc, char** argv) {
     assert(argc == 2);
+
+    const auto wide_low = smartwave::make_value("101", 65);
+    assert(wide_low.text.size() == 9);
+    assert(wide_low.int_value == 5);
+    assert(smartwave::text_of(wide_low) == std::string(62, '0') + "101");
+
+    const std::string high_bit = "1" + std::string(64, '0');
+    const auto wide_high = smartwave::make_value(high_bit, 65);
+    assert(!wide_high.int_value.has_value());
+    assert(smartwave::text_of(wide_high) == high_bit);
+
+    const auto wide_unknown = smartwave::make_value("X1", 65);
+    assert(wide_unknown.has_unknown);
+    assert(wide_unknown.text == std::string(64, 'x') + "1");
+
+    smartwave::Waveform packed_waveform;
+    smartwave::Signal packed_signal;
+    packed_signal.symbol = "p";
+    packed_signal.name = "packed";
+    packed_signal.path = "packed";
+    packed_signal.width = 65;
+    packed_waveform.add_signal(std::move(packed_signal));
+    std::string fst_packed_low(9, '\0');
+    fst_packed_low[7] = static_cast<char>(0x02);
+    fst_packed_low[8] = static_cast<char>(0x80); // FST left-aligns the 65-bit stream across bytes.
+    packed_waveform.add_packed_change_by_id(0, 0, fst_packed_low);
+    packed_waveform.finalize();
+    const auto packed_low = packed_waveform.value_at(0, 0);
+    assert(require_int(packed_low) == 5);
+    assert(smartwave::text_of(*packed_low) == std::string(62, '0') + "101");
+
+    smartwave::Waveform out_of_order;
+    smartwave::Signal unordered_signal;
+    unordered_signal.symbol = "!";
+    unordered_signal.name = "unordered";
+    unordered_signal.path = "unordered";
+    out_of_order.add_signal(std::move(unordered_signal));
+    out_of_order.add_change_by_id(20, 0, "1");
+    out_of_order.add_change_by_id(10, 0, "0");
+    out_of_order.finalize();
+    const auto sorted_changes = out_of_order.changes_of(0, 0, 30);
+    assert(sorted_changes.size() == 2);
+    assert(sorted_changes[0].time == 10);
+    assert(sorted_changes[1].time == 20);
 
     const auto waveform = smartwave::VcdParser{}.parse(std::filesystem::path(argv[1]));
 

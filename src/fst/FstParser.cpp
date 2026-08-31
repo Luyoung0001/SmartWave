@@ -66,15 +66,23 @@ const char* fst_var_type_name(unsigned char typ) {
     }
 }
 
-// State carried through the fstReaderIterBlocks2 callbacks.
+// State carried through the fstReaderIterBlocks3 callbacks.
 struct FstParseContext {
     Waveform* waveform;
     // Map from FST handle (1-based, dense) to SmartWave signal_id.
     std::vector<std::uint32_t> handle_to_signal_id;
-    // Set to true if any signal of FST_VT_VCD_REAL etc. was declared, so the
-    // value-change callback knows that some payloads are ASCII reals.
-    bool has_real = false;
+    // Fixed-width logic callbacks always contain exactly the declared number
+    // of bytes. Zero marks real/string values whose text length is dynamic.
+    std::vector<std::uint32_t> value_length_by_handle;
+    std::vector<bool> packed_eligible_by_handle;
 };
+
+bool is_real_type(unsigned char typ) {
+    return typ == FST_VT_VCD_REAL ||
+           typ == FST_VT_VCD_REAL_PARAMETER ||
+           typ == FST_VT_VCD_REALTIME ||
+           typ == FST_VT_SV_SHORTREAL;
+}
 
 void on_value_change(void* user_data, std::uint64_t time, fstHandle handle,
                      const unsigned char* value) {
@@ -86,11 +94,11 @@ void on_value_change(void* user_data, std::uint64_t time, fstHandle handle,
     if (signal_id == std::numeric_limits<std::uint32_t>::max()) {
         return;
     }
-    // Value bytes are an ASCII bit string of the signal's width for fixed-width
-    // types, or a printable real-number string for VCD_REAL etc. In both cases
-    // make_value() does the right thing: bit strings parse as logic, anything
-    // else (with a '.', '-', or 'e') is stored verbatim with int_value=null.
-    std::string_view text(reinterpret_cast<const char*>(value), std::strlen(reinterpret_cast<const char*>(value)));
+    const auto fixed_length = ctx->value_length_by_handle[handle - 1];
+    const auto length = fixed_length != 0
+        ? static_cast<std::size_t>(fixed_length)
+        : std::strlen(reinterpret_cast<const char*>(value));
+    std::string_view text(reinterpret_cast<const char*>(value), length);
     ctx->waveform->add_change_by_id(time, signal_id, text);
 }
 
@@ -106,6 +114,29 @@ void on_value_change_varlen(void* user_data, std::uint64_t time, fstHandle handl
     }
     std::string_view text(reinterpret_cast<const char*>(value), len);
     ctx->waveform->add_change_by_id(time, signal_id, text);
+}
+
+int on_value_change_packed(void* user_data, std::uint64_t time, fstHandle handle,
+                           const unsigned char* value, std::uint32_t bit_count) {
+    auto* ctx = static_cast<FstParseContext*>(user_data);
+    if (handle == 0 || handle > ctx->handle_to_signal_id.size() ||
+        !ctx->packed_eligible_by_handle[handle - 1]) {
+        return 0;
+    }
+    const auto signal_id = ctx->handle_to_signal_id[handle - 1];
+    if (signal_id == std::numeric_limits<std::uint32_t>::max()) {
+        return 0;
+    }
+    const auto* signal = ctx->waveform->signal_by_id(signal_id);
+    if (signal == nullptr || signal->width != bit_count) {
+        return 0;
+    }
+
+    const auto byte_count = static_cast<std::size_t>((bit_count + 7U) / 8U);
+    ctx->waveform->add_packed_change_by_id(
+        time, signal_id,
+        std::string_view(reinterpret_cast<const char*>(value), byte_count));
+    return 1;
 }
 
 } // namespace
@@ -127,6 +158,8 @@ Waveform FstParser::parse(const std::filesystem::path& path) const {
 
     const auto var_count = ::fstReaderGetMaxHandle(ctx);
     parse_ctx.handle_to_signal_id.assign(var_count, std::numeric_limits<std::uint32_t>::max());
+    parse_ctx.value_length_by_handle.assign(var_count, 0);
+    parse_ctx.packed_eligible_by_handle.assign(var_count, false);
 
     std::vector<std::string> scopes;
     ::fstReaderIterateHierRewind(ctx);
@@ -165,6 +198,12 @@ Waveform FstParser::parse(const std::filesystem::path& path) const {
             signal.symbol = std::to_string(static_cast<unsigned long>(h->u.var.handle));
 
             const auto handle = h->u.var.handle;
+            const auto fixed_value_length =
+                !is_real_type(h->u.var.typ) &&
+                h->u.var.typ != FST_VT_GEN_STRING &&
+                h->u.var.typ != FST_VT_VCD_PORT
+                ? signal.width
+                : 0;
             if (h->u.var.is_alias && handle <= parse_ctx.handle_to_signal_id.size() &&
                 parse_ctx.handle_to_signal_id[handle - 1] != std::numeric_limits<std::uint32_t>::max()) {
                 // Alias: another logical signal sharing the same FST handle.
@@ -181,12 +220,10 @@ Waveform FstParser::parse(const std::filesystem::path& path) const {
                 waveform.add_signal(std::move(signal));
                 if (handle >= 1 && handle <= parse_ctx.handle_to_signal_id.size()) {
                     parse_ctx.handle_to_signal_id[handle - 1] = smartwave_id;
+                    parse_ctx.value_length_by_handle[handle - 1] = fixed_value_length;
+                    parse_ctx.packed_eligible_by_handle[handle - 1] =
+                        fixed_value_length != 0;
                 }
-            }
-            if (h->u.var.typ == FST_VT_VCD_REAL ||
-                h->u.var.typ == FST_VT_VCD_REALTIME ||
-                h->u.var.typ == FST_VT_VCD_REAL_PARAMETER) {
-                parse_ctx.has_real = true;
             }
             break;
         }
@@ -199,7 +236,9 @@ Waveform FstParser::parse(const std::filesystem::path& path) const {
     }
 
     ::fstReaderSetFacProcessMaskAll(ctx);
-    ::fstReaderIterBlocks2(ctx, on_value_change, on_value_change_varlen, &parse_ctx, nullptr);
+    ::fstReaderIterBlocks3(
+        ctx, on_value_change, on_value_change_varlen, on_value_change_packed,
+        &parse_ctx, nullptr);
 
     ::fstReaderClose(ctx);
 

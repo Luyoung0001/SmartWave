@@ -435,6 +435,12 @@ int             fstReaderIterBlocks2(void *ctx,
                         void (*value_change_callback)(void *user_callback_data_pointer, uint64_t time, fstHandle facidx, const unsigned char *value),
                         void (*value_change_callback_varlen)(void *user_callback_data_pointer, uint64_t time, fstHandle facidx, const unsigned char *value, uint32_t len),
                         void *user_callback_data_pointer, FILE *vcdhandle);
+/* Packed values are MSB-first; return nonzero to consume one without ASCII expansion. */
+int             fstReaderIterBlocks3(void *ctx,
+                        void (*value_change_callback)(void *user_callback_data_pointer, uint64_t time, fstHandle facidx, const unsigned char *value),
+                        void (*value_change_callback_varlen)(void *user_callback_data_pointer, uint64_t time, fstHandle facidx, const unsigned char *value, uint32_t len),
+                        int (*value_change_callback_packed)(void *user_callback_data_pointer, uint64_t time, fstHandle facidx, const unsigned char *value, uint32_t bit_count),
+                        void *user_callback_data_pointer, FILE *vcdhandle);
 void            fstReaderIterBlocksSetNativeDoublesOnCallback(void *ctx, int enable);
 void *          fstReaderOpen(const char *nam);
 void *          fstReaderOpenForUtilitiesOnly(void);

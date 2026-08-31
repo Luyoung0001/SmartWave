@@ -184,6 +184,7 @@ target_link_libraries(smartwave_core_tests
 
 target_compile_options(smartwave_core_tests
     PRIVATE
+        -UNDEBUG
         -Wall
         -Wextra
         -Wpedantic

@@ -89,6 +89,34 @@ buses). Wall clock includes parse + query + JSON formatting:
 The bottleneck is the VCD parser (mmap + tokenizer); DuckDB / SQL execution
 adds < 100ms even on the 2GB workload.
 
+### Local FST benchmark
+
+Large FST benchmark files are generated under the ignored
+`tests/generated/fst-bench/` directory. Run every preset, or name only the
+presets you need:
+
+```bash
+tests/benchmark_fst.sh
+tests/benchmark_fst.sh 1m 5m
+SMARTWAVE_BENCH_RUNS=1 tests/benchmark_fst.sh 1m
+```
+
+The presets target approximate compressed file sizes. The script runs each
+preset three times and reports the median by default. With direct packed-value
+callbacks between libfst and SmartWave, the same 16-signal workload produced:
+
+| preset | FST size | changes | parse + info | RSS |
+|--------|----------|---------|--------------|-----|
+| 1m     | 1.06MB   | 225,528 | 0.33s        | 272MB |
+| 5m     | 5.36MB   | 1,127,528 | 1.62s      | 785MB |
+| 10m    | 10.74MB  | 2,255,028 | 3.32s      | 1.41GB |
+
+For FST, compressed size is not directly comparable to VCD size. Parse time
+and memory follow the decompressed value-change count more closely than the
+on-disk size. Before the packed callback, libfst expanded every binary value
+to ASCII and SmartWave immediately packed it again; the same presets took
+2.88s, 13.67s, and 26.55s respectively.
+
 ## Response format
 
 Every `sql` invocation returns a JSON object:

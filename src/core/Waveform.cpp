@@ -4,13 +4,13 @@
 #include <charconv>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 
 namespace smartwave {
 
 namespace {
-} // namespace
 
-Value make_value(std::string_view text, std::uint32_t width) {
+Value make_literal_value(std::string_view text, std::uint32_t width) {
     Value value;
     value.width = width;
 
@@ -25,59 +25,113 @@ Value make_value(std::string_view text, std::uint32_t width) {
     }
 
     value.has_unknown = has_unknown;
+    value.text.reserve(text.size());
+    if (logic_only && text.size() < width) {
+        const char msb = text.front();
+        const char raw_pad = (msb == 'x' || msb == 'X' || msb == 'z' || msb == 'Z') ? msb : '0';
+        const char pad = (raw_pad == 'X') ? 'x' : (raw_pad == 'Z') ? 'z' : raw_pad;
+        value.text.assign(width - text.size(), pad);
+    }
+    for (char ch : text) {
+        value.text.push_back((ch == 'X') ? 'x' : (ch == 'Z') ? 'z' : ch);
+    }
+    return value;
+}
 
-    // Path 1: x/z present — keep literal text (sign-extended to width when shorter).
-    if (has_unknown || !logic_only) {
-        value.text.reserve(text.size());
-        if (logic_only && text.size() < width && !text.empty()) {
-            const char msb = text.front();
-            const char raw_pad = (msb == 'x' || msb == 'X' || msb == 'z' || msb == 'Z') ? msb : '0';
-            const char pad = (raw_pad == 'X') ? 'x' : (raw_pad == 'Z') ? 'z' : raw_pad;
-            value.text.assign(width - text.size(), pad);
+Value make_packed_value(std::string_view packed_value, std::uint32_t width) {
+    Value value;
+    value.width = width;
+
+    const std::size_t n_bytes = static_cast<std::size_t>((width + 7U) / 8U);
+    if (packed_value.size() < n_bytes) {
+        throw std::invalid_argument("packed value is shorter than its declared width");
+    }
+
+    const auto* input = reinterpret_cast<const unsigned char*>(packed_value.data());
+    const auto padding = static_cast<unsigned int>((8U - (width % 8U)) % 8U);
+    if (width <= 64) {
+        std::uint64_t v = 0;
+        for (std::size_t i = 0; i < n_bytes; ++i) {
+            v = (v << 8U) | input[i];
         }
-        for (char ch : text) {
-            value.text.push_back((ch == 'X') ? 'x' : (ch == 'Z') ? 'z' : ch);
-        }
+        value.int_value = padding == 0 ? v : v >> padding;
         return value;
     }
 
-    // Path 2: pure logic, no x/z. Choose storage by width.
+    value.text.resize(n_bytes);
+    auto* output = reinterpret_cast<unsigned char*>(value.text.data());
+    if (padding == 0) {
+        std::copy_n(input, n_bytes, output);
+    } else {
+        output[0] = static_cast<unsigned char>(input[0] >> padding);
+        for (std::size_t i = 1; i < n_bytes; ++i) {
+            output[i] = static_cast<unsigned char>(
+                (input[i - 1] << (8U - padding)) | (input[i] >> padding));
+        }
+    }
+
+    bool fits_in_u64 = true;
+    for (std::size_t i = 0; i + 8 < n_bytes; ++i) {
+        if (output[i] != 0) {
+            fits_in_u64 = false;
+            break;
+        }
+    }
+    if (fits_in_u64) {
+        std::uint64_t v = 0;
+        const std::size_t lo_start = n_bytes > 8 ? n_bytes - 8 : 0;
+        for (std::size_t i = lo_start; i < n_bytes; ++i) {
+            v = (v << 8U) | output[i];
+        }
+        value.int_value = v;
+    }
+    return value;
+}
+
+} // namespace
+
+Value make_value(std::string_view text, std::uint32_t width) {
+    Value value;
+    value.width = width;
+
+    if (text.empty()) {
+        return make_literal_value(text, width);
+    }
+
     if (width <= 64) {
-        // Fits in int_value; text stays empty and is reconstructed on demand.
         std::uint64_t v = 0;
         for (char ch : text) {
-            v = (v << 1U) | static_cast<std::uint64_t>(ch == '1');
+            if (ch != '0' && ch != '1') {
+                return make_literal_value(text, width);
+            }
+            v = (v << 1U) | static_cast<std::uint64_t>(ch - '0');
         }
         value.int_value = v;
         return value;
     }
 
-    // Wide bus: pack bits as big-endian bytes.
     const std::size_t n_bytes = static_cast<std::size_t>((width + 7U) / 8U);
     value.text.assign(n_bytes, '\0');
     auto* packed = reinterpret_cast<unsigned char*>(value.text.data());
     const std::uint32_t input_bits = static_cast<std::uint32_t>(text.size());
-    // Right-align: bit (input_bits - 1 - i) of value gets char text[i].
-    // bit p of value (LSB=0) → byte (n_bytes - 1 - p/8), bit p%8.
+    bool fits_in_u64 = true;
+
     for (std::uint32_t i = 0; i < input_bits; ++i) {
-        if (text[i] == '1') {
-            const std::uint32_t bit_pos = input_bits - 1 - i;
-            const std::size_t byte_idx = n_bytes - 1 - (bit_pos / 8);
-            packed[byte_idx] |= static_cast<unsigned char>(1U << (bit_pos % 8));
+        const char ch = text[i];
+        if (ch != '0' && ch != '1') {
+            return make_literal_value(text, width);
         }
+        if (ch == '0') {
+            continue;
+        }
+
+        const std::uint32_t bit_pos = input_bits - 1 - i;
+        const std::size_t byte_idx = n_bytes - 1 - (bit_pos / 8);
+        packed[byte_idx] |= static_cast<unsigned char>(1U << (bit_pos % 8));
+        fits_in_u64 = fits_in_u64 && bit_pos < 64;
     }
 
-    // If the value fits in 64 bits, also expose int_value for fast comparisons.
-    bool fits = true;
-    if (n_bytes > 8) {
-        for (std::size_t i = 0; i < n_bytes - 8; ++i) {
-            if (packed[i] != 0) {
-                fits = false;
-                break;
-            }
-        }
-    }
-    if (fits) {
+    if (fits_in_u64) {
         std::uint64_t v = 0;
         const std::size_t lo_start = (n_bytes >= 8) ? n_bytes - 8 : 0;
         for (std::size_t i = lo_start; i < n_bytes; ++i) {
@@ -174,12 +228,26 @@ void Waveform::add_change_by_id(std::uint64_t time, std::uint32_t signal_id, std
     if (signal_id >= signals_.size()) {
         return;
     }
-    const auto& signal = signals_[signal_id];
+    add_change_value_by_id(time, signal_id, make_value(value_text, signals_[signal_id].width));
+}
+
+void Waveform::add_packed_change_by_id(std::uint64_t time, std::uint32_t signal_id, std::string_view packed_value) {
+    if (signal_id >= signals_.size()) {
+        return;
+    }
+    add_change_value_by_id(time, signal_id, make_packed_value(packed_value, signals_[signal_id].width));
+}
+
+void Waveform::add_change_value_by_id(std::uint64_t time, std::uint32_t signal_id, Value value) {
     Change change;
     change.time = time;
     change.signal_id = signal_id;
-    change.value = make_value(value_text, signal.width);
-    changes_by_signal_[signal_id].push_back(std::move(change));
+    change.value = std::move(value);
+    auto& changes = changes_by_signal_[signal_id];
+    if (!changes.empty() && changes.back().time > time) {
+        changes_are_sorted_ = false;
+    }
+    changes.push_back(std::move(change));
 
     if (!saw_change_) {
         start_time_ = time;
@@ -193,11 +261,15 @@ void Waveform::add_change_by_id(std::uint64_t time, std::uint32_t signal_id, std
 }
 
 void Waveform::finalize() {
+    if (changes_are_sorted_) {
+        return;
+    }
     for (auto& changes : changes_by_signal_) {
         std::stable_sort(changes.begin(), changes.end(), [](const Change& a, const Change& b) {
             return a.time < b.time;
         });
     }
+    changes_are_sorted_ = true;
 }
 
 const Signal* Waveform::find_signal(std::string_view path) const {

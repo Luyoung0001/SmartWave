@@ -5017,6 +5017,16 @@ int fstReaderIterBlocks2(void *ctx,
         void (*value_change_callback_varlen)(void *user_callback_data_pointer, uint64_t time, fstHandle facidx, const unsigned char *value, uint32_t len),
         void *user_callback_data_pointer, FILE *fv)
 {
+return(fstReaderIterBlocks3(ctx, value_change_callback, value_change_callback_varlen, NULL, user_callback_data_pointer, fv));
+}
+
+
+int fstReaderIterBlocks3(void *ctx,
+        void (*value_change_callback)(void *user_callback_data_pointer, uint64_t time, fstHandle facidx, const unsigned char *value),
+        void (*value_change_callback_varlen)(void *user_callback_data_pointer, uint64_t time, fstHandle facidx, const unsigned char *value, uint32_t len),
+        int (*value_change_callback_packed)(void *user_callback_data_pointer, uint64_t time, fstHandle facidx, const unsigned char *value, uint32_t bit_count),
+        void *user_callback_data_pointer, FILE *fv)
+{
 struct fstReaderContext *xc = (struct fstReaderContext *)ctx;
 
 uint64_t previous_time = UINT64_MAX;
@@ -5910,35 +5920,44 @@ for(;;)
 
                                         if(!(vli & 1))
                                                 {
-                                                int byte = 0;
-                                                int bit;
-                                                unsigned int j;
-
-                                                for(j=0;j<len;j++)
+                                                int packed_handled = 0;
+                                                if(value_change_callback_packed && !fv)
                                                         {
-                                                        unsigned char ch;
-                                                        byte = j/8;
-                                                        bit = 7 - (j & 7);
-                                                        ch = ((vdata[byte] >> bit) & 1) | '0';
-                                                        xc->temp_signal_value_buf[j] = ch;
+                                                        packed_handled = value_change_callback_packed(
+                                                                user_callback_data_pointer, time_table[i], idx+1, vdata, len);
                                                         }
-                                                xc->temp_signal_value_buf[j] = 0;
-
-                                                if(value_change_callback)
+                                                if(!packed_handled)
                                                         {
-                                                        value_change_callback(user_callback_data_pointer, time_table[i], idx+1, xc->temp_signal_value_buf);
-                                                        }
-                                                        else
-                                                        {
-                                                        if(fv)  {
-                                                                unsigned char ch_bp = (xc->signal_typs[idx] != FST_VT_VCD_PORT) ? 'b' : 'p';
+                                                        int byte = 0;
+                                                        int bit;
+                                                        unsigned int j;
 
-                                                                fstWritex(xc, &ch_bp, 1);
-                                                                fstWritex(xc, xc->temp_signal_value_buf, len);
+                                                        for(j=0;j<len;j++)
+                                                                {
+                                                                unsigned char ch;
+                                                                byte = j/8;
+                                                                bit = 7 - (j & 7);
+                                                                ch = ((vdata[byte] >> bit) & 1) | '0';
+                                                                xc->temp_signal_value_buf[j] = ch;
+                                                                }
+                                                        xc->temp_signal_value_buf[j] = 0;
+
+                                                        if(value_change_callback)
+                                                                {
+                                                                value_change_callback(user_callback_data_pointer, time_table[i], idx+1, xc->temp_signal_value_buf);
+                                                                }
+                                                                else
+                                                                {
+                                                                if(fv)  {
+                                                                        unsigned char ch_bp = (xc->signal_typs[idx] != FST_VT_VCD_PORT) ? 'b' : 'p';
+
+                                                                        fstWritex(xc, &ch_bp, 1);
+                                                                        fstWritex(xc, xc->temp_signal_value_buf, len);
+                                                                        }
                                                                 }
                                                         }
 
-                                                len = byte+1;
+                                                len = (len + 7) / 8;
                                                 }
                                                 else
                                                 {

@@ -1,6 +1,7 @@
 build/
 .cache/
 compile_commands.json
+# Local waveform and benchmark artifacts.
 tests/generated/
 *.o
 *.a

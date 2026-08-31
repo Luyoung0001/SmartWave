@@ -33,6 +33,8 @@ public:
     // Same semantics as add_change but skips the symbol → id lookup. Used by
     // parsers that already track signal ids natively (e.g. FST handles).
     void add_change_by_id(std::uint64_t time, std::uint32_t signal_id, std::string_view value_text);
+    // Adds an MSB-first packed bit stream such as libfst's binary value form.
+    void add_packed_change_by_id(std::uint64_t time, std::uint32_t signal_id, std::string_view packed_value);
     void finalize();
 
     const std::string& timescale() const { return timescale_; }
@@ -56,10 +58,13 @@ public:
     std::vector<const Signal*> changed_between(std::uint64_t begin, std::uint64_t end) const;
 
 private:
+    void add_change_value_by_id(std::uint64_t time, std::uint32_t signal_id, Value value);
+
     std::string timescale_ = "1ps";
     std::uint64_t start_time_ = 0;
     std::uint64_t end_time_ = 0;
     bool saw_change_ = false;
+    bool changes_are_sorted_ = true;
     std::size_t change_count_ = 0;
 
     std::vector<Signal> signals_;
