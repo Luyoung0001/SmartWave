@@ -1,4 +1,5 @@
 #include "smartwave/cli/Cli.hpp"
+#include "WaveformCache.hpp"
 
 #include "smartwave/core/Error.hpp"
 #include "smartwave/core/Waveform.hpp"
@@ -6,6 +7,8 @@
 #include "smartwave/sql/SqlEngine.hpp"
 #include "smartwave/vcd/VcdParser.hpp"
 
+#include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -13,6 +16,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace smartwave {
 namespace {
@@ -23,6 +28,11 @@ void print_usage() {
         << "\n"
         << "Usage:\n"
         << "  smartwave <file.vcd> info\n"
+        << "  smartwave <file.vcd|file.fst> context <tick> <path-or-suffix>... [--around N] [--compact]\n"
+        << "    Decimal ticks. Include N events on either side of the active value (default 1).\n"
+        << "  smartwave <file.vcd|file.fst> sample <clock> <signal>... [--edge rising|falling|any]\n"
+        << "    [--begin T] [--end T] [--limit N] [--compact] (default rising, 32 rows)\n"
+        << "    --compact renders known buses of 8+ bits as hex. Set SMARTWAVE_CACHE_DIR to reuse parsed traces.\n"
         << "  smartwave <file.vcd> list\n"
         << "  smartwave <file.vcd> value-at <signal.path> <time>\n"
         << "  smartwave <file.vcd> snapshot <time>\n"
@@ -78,7 +88,12 @@ std::string json_escape(const std::string& text) {
             out << "\\t";
             break;
         default:
-            out << ch;
+            if (static_cast<unsigned char>(ch) < 0x20) {
+                constexpr char hex[] = "0123456789abcdef";
+                out << "\\u00" << hex[ch >> 4] << hex[ch & 15];
+            } else {
+                out << ch;
+            }
             break;
         }
     }
@@ -99,8 +114,28 @@ void print_json_u64_field(const char* name, std::uint64_t value, bool trailing =
     }
 }
 
-void print_value_fields(const Value& value, bool trailing = false) {
-    print_json_string_field("value_text", text_of(value));
+std::string display_value(const Value& value, bool compact) {
+    if (!compact || value.width < 8 || value.has_unknown) {
+        return text_of(value);
+    }
+    if (value.int_value) {
+        std::ostringstream out;
+        out << "0x" << std::hex << *value.int_value;
+        return out.str();
+    }
+    if (value.width <= 64) return text_of(value); // Real and string literals.
+    constexpr char hex[] = "0123456789abcdef";
+    std::string out = "0x";
+    for (unsigned char byte : value.text) {
+        if (out.size() > 2 || byte >= 16) out += hex[byte >> 4];
+        if (out.size() > 2 || byte != 0) out += hex[byte & 15];
+    }
+    if (out.size() == 2) out += '0';
+    return out;
+}
+
+void print_value_fields(const Value& value, bool trailing = false, bool compact = false) {
+    print_json_string_field("value_text", display_value(value, compact));
     if (value.int_value.has_value()) {
         std::cout << "\"value_int\":" << *value.int_value << ",";
     } else {
@@ -309,20 +344,189 @@ void cmd_changed_between(const Waveform& waveform, std::uint64_t begin, std::uin
     std::cout << "]\n";
 }
 
-// Pick a parser by file extension first; fall back to magic-byte sniffing for
-// files without a useful extension. The FST writer always begins with a 7-byte
-// header section header (block type 0 followed by a 64-bit big-endian length);
-// the simplest reliable check is the GTKWave magic at offset ~0x100 — but
-// extension matching is enough for the AI/CLI path and avoids a stat call.
-Waveform parse_waveform(const std::filesystem::path& file) {
+Waveform parse_waveform(const std::filesystem::path& file, const std::vector<std::string>& selectors = {}) {
+    WaveformCache cache(file, selectors);
+    if (auto cached = cache.load()) return std::move(*cached);
     auto ext = file.extension().string();
     for (auto& ch : ext) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     }
-    if (ext == ".fst") {
-        return FstParser{}.parse(file);
+    auto waveform = ext == ".fst" ? FstParser{}.parse(file, selectors) : VcdParser{}.parse(file, selectors);
+    cache.save(waveform);
+    return waveform;
+}
+
+std::uint64_t decimal_number(std::string_view text) {
+    std::uint64_t number = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
+    if (error != std::errc{} || end != text.data() + text.size()) {
+        throw SmartWaveError(ErrorCode::UsageError, "invalid number: " + std::string(text),
+            "Use non-negative decimal integers for raw ticks and counts.");
     }
-    return VcdParser{}.parse(file);
+    return number;
+}
+
+void print_events(const std::vector<Change>& changes, std::size_t begin, std::size_t end, bool compact) {
+    std::cout << "[";
+    for (auto i = begin; i < end; ++i) {
+        if (i != begin) std::cout << ",";
+        std::cout << "[" << changes[i].time << ",\"" << json_escape(display_value(changes[i].value, compact)) << "\"]";
+    }
+    std::cout << "]";
+}
+
+void cmd_context(const std::string& file, int argc, char** argv) {
+    constexpr auto usage = "Example: smartwave trace.fst context 20 clk valid ready state --around 2";
+    if (argc < 5) {
+        throw SmartWaveError(ErrorCode::UsageError, "context requires a tick and signals", usage);
+    }
+    const auto time = decimal_number(argv[3]);
+    bool compact = false;
+    std::vector<std::string> selectors;
+    std::optional<std::uint64_t> around;
+    for (int i = 4; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--around") {
+            if (around || i + 1 >= argc) {
+                throw SmartWaveError(ErrorCode::UsageError, "expected one --around count", usage);
+            }
+            around = decimal_number(argv[++i]);
+        } else if (arg == "--compact") {
+            compact = true;
+        } else if (arg.empty() || arg.starts_with("--")) {
+            throw SmartWaveError(ErrorCode::UsageError, "invalid context argument: " + arg, usage);
+        } else {
+            selectors.push_back(arg);
+        }
+    }
+    if (selectors.empty()) {
+        throw SmartWaveError(ErrorCode::UsageError, "context requires at least one signal", usage);
+    }
+
+    const auto waveform = parse_waveform(file, selectors);
+    if (time < waveform.start_time() || time > waveform.end_time()) {
+        throw SmartWaveError(ErrorCode::UsageError, "tick outside the trace: " + std::to_string(time),
+            "Use ticks in [" + std::to_string(waveform.start_time()) + ", " +
+            std::to_string(waveform.end_time()) + "] at " + waveform.timescale() + " per tick.");
+    }
+    const std::size_t radius = around.value_or(1);
+    std::cout << "{";
+    print_json_string_field("timescale", waveform.timescale());
+    print_json_u64_field("start_time", waveform.start_time());
+    print_json_u64_field("end_time", waveform.end_time());
+    print_json_u64_field("time", time);
+    std::cout << "\"signals\":[";
+    for (const auto& signal : waveform.signals()) {
+        const auto& changes = waveform.changes_for_symbol(signal.symbol);
+        const auto next = std::upper_bound(changes.begin(), changes.end(), time,
+            [](std::uint64_t t, const Change& change) { return t < change.time; });
+        const auto after = static_cast<std::size_t>(next - changes.begin());
+        const auto current = after ? after - 1 : 0;
+        const auto begin = current - std::min(current, radius);
+        const auto end = after + std::min(changes.size() - after, radius);
+
+        if (signal.id != 0) std::cout << ",";
+        std::cout << "{";
+        print_json_string_field("path", signal.path);
+        print_json_u64_field("width", signal.width);
+        if (after) {
+            print_json_u64_field("event_time", changes[current].time);
+            print_value_fields(changes[current].value, true, compact);
+        } else {
+            std::cout << "\"event_time\":null,\"value_text\":null,\"value_int\":null,\"has_unknown\":true,";
+        }
+        std::cout << "\"before\":";
+        print_events(changes, begin, current, compact);
+        std::cout << ",\"after\":";
+        print_events(changes, after, end, compact);
+        std::cout << ",";
+        print_json_u64_field("omitted_before", begin);
+        print_json_u64_field("omitted_after", changes.size() - end, false);
+        std::cout << "}";
+    }
+    std::cout << "]}\n";
+}
+
+void cmd_sample(const std::string& file, int argc, char** argv) {
+    constexpr auto usage = "Example: smartwave trace.fst sample clk valid ready data --begin 10 --end 50 --limit 8";
+    std::vector<std::string> selectors;
+    std::string edge = "rising";
+    std::uint64_t begin = 0;
+    std::optional<std::uint64_t> end;
+    std::uint64_t limit = 32;
+    bool compact = false;
+    for (int i = 3; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--compact") {
+            compact = true;
+        } else if (arg == "--edge" || arg == "--begin" || arg == "--end" || arg == "--limit") {
+            if (++i == argc) throw SmartWaveError(ErrorCode::UsageError, "missing value for " + arg, usage);
+            if (arg == "--edge") edge = argv[i];
+            if (arg == "--begin") begin = decimal_number(argv[i]);
+            if (arg == "--end") end = decimal_number(argv[i]);
+            if (arg == "--limit") limit = decimal_number(argv[i]);
+        } else if (arg.empty() || arg.starts_with("--")) {
+            throw SmartWaveError(ErrorCode::UsageError, "invalid sample argument: " + arg, usage);
+        } else {
+            selectors.push_back(arg);
+        }
+    }
+    if (selectors.size() < 2 || limit == 0 || (end && *end < begin)) {
+        throw SmartWaveError(ErrorCode::UsageError,
+            "sample requires a clock, targets, begin <= end and a positive limit", usage);
+    }
+    if (edge != "rising" && edge != "falling" && edge != "any") {
+        throw SmartWaveError(ErrorCode::UsageError, "expected --edge rising, falling or any", usage);
+    }
+    const auto waveform = parse_waveform(file, selectors);
+    const auto& signals = waveform.signals();
+    if (signals.size() < 2) {
+        throw SmartWaveError(ErrorCode::UsageError, "select a target other than the clock", usage);
+    }
+    const auto& clock = signals.front();
+    const auto& ticks = waveform.changes_for_symbol(clock.symbol);
+    std::vector<const std::vector<Change>*> targets;
+    std::cout << "{";
+    print_json_string_field("timescale", waveform.timescale());
+    print_json_string_field("clock", clock.path);
+    print_json_string_field("edge", edge);
+    std::cout << "\"signals\":[";
+    for (std::size_t i = 1; i < signals.size(); ++i) {
+        const auto& signal = signals[i];
+        targets.push_back(&waveform.changes_for_symbol(signal.symbol));
+        if (i > 1) std::cout << ",";
+        std::cout << "{";
+        print_json_string_field("path", signal.path);
+        print_json_u64_field("width", signal.width, false);
+        std::cout << "}";
+    }
+    std::cout << "],\"rows\":[";
+    std::uint64_t count = 0;
+    bool truncated = false;
+    auto it = std::lower_bound(ticks.begin(), ticks.end(), begin,
+        [](const Change& change, std::uint64_t t) { return change.time < t; });
+    if (it == ticks.begin() && it != ticks.end()) ++it;
+    for (; it != ticks.end() && (!end || it->time <= *end); ++it) {
+        if (!edge_matches(edge, (it - 1)->value, it->value)) continue;
+        if (count == limit) {
+            truncated = true;
+            break;
+        }
+        if (count++) std::cout << ",";
+        std::cout << "[" << it->time;
+        for (const auto* changes : targets) {
+            const auto next = std::upper_bound(changes->begin(), changes->end(), it->time,
+                [](std::uint64_t t, const Change& change) { return t < change.time; });
+            if (next == changes->begin()) {
+                std::cout << ",null";
+            } else {
+                std::cout << ",\"" << json_escape(display_value((next - 1)->value, compact)) << "\"";
+            }
+        }
+        std::cout << "]";
+    }
+    std::cout << "],\"row_count\":" << count
+              << ",\"truncated\":" << (truncated ? "true" : "false") << "}\n";
 }
 
 void cmd_sql(const Waveform& waveform, const std::string& sql, std::uint64_t row_limit) {
@@ -354,6 +558,15 @@ int run_cli(int argc, char** argv) {
         const std::string command = argv[2];
         if (command == "--schema" || command == "schema") {
             std::cout << sql_schema_json() << "\n";
+            return 0;
+        }
+
+        if (command == "context") {
+            cmd_context(file, argc, argv);
+            return 0;
+        }
+        if (command == "sample") {
+            cmd_sample(file, argc, argv);
             return 0;
         }
 

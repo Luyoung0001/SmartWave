@@ -191,7 +191,7 @@ inline bool is_data_keyword(std::string_view token) {
 
 } // namespace
 
-Waveform VcdParser::parse(const std::filesystem::path& path) const {
+Waveform VcdParser::parse(const std::filesystem::path& path, const std::vector<std::string>& selectors) const {
     MappedFile file(path);
     Tokenizer tok(file.data(), file.end());
 
@@ -201,6 +201,7 @@ Waveform VcdParser::parse(const std::filesystem::path& path) const {
     std::vector<std::string_view> body;
     bool in_header = true;
     std::uint64_t current_time = 0;
+    bool saw_timestamp = false;
 
     auto finish_header_section = [&]() {
         if (current_keyword == "$timescale") {
@@ -222,6 +223,9 @@ Waveform VcdParser::parse(const std::filesystem::path& path) const {
             waveform.add_signal(std::move(signal));
         } else if (current_keyword == "$enddefinitions") {
             in_header = false;
+            if (!selectors.empty()) {
+                waveform = waveform.selected_catalog(selectors);
+            }
         }
         current_keyword.clear();
         body.clear();
@@ -275,7 +279,17 @@ Waveform VcdParser::parse(const std::filesystem::path& path) const {
         const char first = token.front();
         if (first == '#') {
             current_time = parse_u64(token.substr(1), "timestamp");
+            if (!selectors.empty()) {
+                waveform.note_time(current_time);
+                saw_timestamp = true;
+            }
             continue;
+        }
+        // Initial dump values can precede the first explicit timestamp, even
+        // when none of those values belong to a selected signal.
+        if (!selectors.empty() && !saw_timestamp) {
+            waveform.note_time(0);
+            saw_timestamp = true;
         }
         if (first == '0' || first == '1' || first == 'x' || first == 'X' ||
             first == 'z' || first == 'Z') {
@@ -309,6 +323,10 @@ Waveform VcdParser::parse(const std::filesystem::path& path) const {
         // Unknown leading character — fall through silently to mirror the previous parser.
     }
 
+    if (in_header && !selectors.empty()) {
+        throw SmartWaveError(ErrorCode::VcdParseError, "missing $enddefinitions",
+            "Check that the VCD contains a complete signal catalog.");
+    }
     waveform.finalize();
     return waveform;
 }

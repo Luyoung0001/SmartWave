@@ -8,7 +8,7 @@ namespace smartwave {
 
 class VcdParser {
 public:
-    Waveform parse(const std::filesystem::path& path) const;
+    Waveform parse(const std::filesystem::path& path, const std::vector<std::string>& selectors = {}) const;
 };
 
 } // namespace smartwave

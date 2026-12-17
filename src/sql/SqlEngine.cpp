@@ -132,6 +132,20 @@ std::string sql_schema_json() {
     {"name":"end_time","type":"UBIGINT"}
   ],"description":"Find every time window in [begin_time,end_time] where the predicate holds. Predicate grammar (case-insensitive AND, no OR/parens): PATH ('=' | '!=') LITERAL ['AND' PATH ('=' | '!=') LITERAL]*. Literals are decimal, 0x... (hex), 0b... (binary), or 'x'/'z' (single bit). Example: search_intervals('tb.valid = 1 AND tb.ready = 1', 0, NULL)."}
 ],
+"context":{
+  "usage":"smartwave <file.vcd|file.fst> context <tick> <signal>... [--around N] [--compact]",
+  "selectors":"Case-sensitive exact paths first, then unique dot-separated suffixes. Repeated paths are returned once.",
+  "time":"Decimal raw tick within the trace bounds. event_time is the last recorded update at or before the tick, or null.",
+  "response":"timescale, start_time, end_time, time, signals[{path,width,event_time,value_text,value_int,has_unknown,before,after,omitted_before,omitted_after}]",
+  "neighbors":"Up to N [tick,value_text] pairs per side of the active event, oldest first. Default 1, use 0 for current values only."
+},
+"sample":{
+  "usage":"smartwave <file> sample <clock> <signal>... [--edge rising|falling|any] [--begin T] [--end T] [--limit N] [--compact]",
+  "defaults":"Rising edges, inclusive decimal tick bounds, positive limit (default 32). Same selectors as context.",
+  "response":"timescale, clock, edge, signals[{path,width}], rows[[tick,...values]], row_count, truncated. Values follow signals order. Null before first update, last value at each tick wins."
+},
+"compact":"For context and sample, --compact renders known buses of 8+ bits as 0x hex. X/Z remain bit strings.",
+"cache":"Set SMARTWAVE_CACHE_DIR to a private local directory to reuse parsed waveforms across queries with the same ordered selectors. Disabled by default.",
 "response_format":{
   "shape":"{\"columns\":[{name,type}],\"rows\":[...],\"row_count\":N,\"truncated\":bool}",
   "default_row_limit":10000,
@@ -141,7 +155,7 @@ std::string sql_schema_json() {
   "read-only: only SELECT and EXPLAIN statements are accepted",
   "single statement per request: multi-statement input is rejected",
   "rows beyond the row limit are dropped and truncated=true is reported",
-  "signal paths are exact match; case-sensitive",
+  "SQL signal paths are exact match; case-sensitive",
   "value_int is null when has_unknown=true or width > 64 with non-fitting value"
 ],
 "notes":[
@@ -150,12 +164,13 @@ std::string sql_schema_json() {
   "intervals_where matches by integer when both sides have value_int, otherwise by literal text"
 ],
 "errors":{
-  "shape":"On any failure the CLI returns {\"error\":{\"code\":...,\"message\":...,\"hint\":...}} on stdout with exit code 1. On success it returns the response_format object with exit code 0.",
+  "shape":"On failure the CLI returns {\"error\":{\"code\":...,\"message\":...,\"hint\":...}} on stdout with exit code 1. Successful SQL queries return the response_format object with exit code 0.",
   "codes":[
     {"code":"USAGE_ERROR","when":"argv shape is wrong (missing arg, unknown flag)"},
     {"code":"FILE_NOT_FOUND","when":"VCD file cannot be opened, stat'd, or mmap'd"},
     {"code":"VCD_PARSE_ERROR","when":"VCD content is malformed (e.g. non-numeric width)"},
     {"code":"SIGNAL_NOT_FOUND","when":"a referenced signal path does not exist; emitted from both native CLI and SQL paths"},
+    {"code":"SIGNAL_AMBIGUOUS","when":"a context or sample selector matches multiple declarations. The hint lists up to five paths."},
     {"code":"SQL_PARSE_ERROR","when":"DuckDB could not parse the SQL text"},
     {"code":"SQL_MULTI_STATEMENT","when":"SQL guard: more than one statement was submitted"},
     {"code":"SQL_WRITE_REJECTED","when":"SQL guard: a non-SELECT/EXPLAIN statement (DROP, INSERT, ALTER, …) was submitted"},

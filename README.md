@@ -1,15 +1,14 @@
 # SmartWave
 
 SmartWave is a C++ waveform query engine designed for AI-assisted RTL debug.
-It exposes VCD waveform data through a SQL-compatible interface, so agents and
-scripts can query simulation results with stable, structured semantics instead
-of relying on a graphical waveform viewer.
+It reads VCD and FST files. Use `context` to inspect a known failure tick,
+`sample` to compare signals across clock edges, or SQL to find and aggregate events.
 
 The core idea is simple:
 
 - C++ parses, indexes, and executes waveform-specific operations.
 - SQL handles filtering, sorting, joining, grouping, limiting, and projection.
-- AI tools talk to SmartWave through read-only SQL and receive JSON results.
+- AI tools receive JSON from native commands and read-only SQL.
 
 ## Status (v0.1)
 
@@ -33,7 +32,7 @@ What works today:
   (e.g. `'tb.valid = 1 AND tb.ready = 1'`). These two work around DuckDB's
   "table functions cannot take column references" limitation so AI agents
   can express the bread-and-butter waveform questions in one bound call.
-- Per-query row cap (`--limit N`, default 10000) with `truncated=true` surfaced
+- SQL row cap (`--limit N`, default 10000) with `truncated=true` surfaced
   to the caller.
 - Packed-byte storage for wide-bus values; 8192-bit payloads cost ~1 KB each.
 - Structured JSON errors on every failure path: `{error:{code,message,hint}}`,
@@ -44,7 +43,7 @@ What is **not** done yet:
 
 - WLF, GHW, FSDB input. VCD and FST only.
 - Multi-platform builds — Linux only by design.
-- Glob / regex signal lookup; only exact paths.
+- Glob / regex selectors in native commands. `context` and `sample` accept unique suffixes.
 - Vector-aware `edges` (only width-1 or 0/1 ints fire rising/falling).
 - Sub-query expressions (`signal[31:24]`, masks, multi-signal correlation).
 - Streaming for files larger than RAM.
@@ -73,6 +72,87 @@ smartwave sim.vcd sql "SELECT path FROM signals ORDER BY path"
 smartwave sim.vcd sql "SELECT * FROM value_at('tb.state', 100000)"
 smartwave sim.vcd sql "SELECT count(*) FROM intervals_where('tb.valid', 1, 0, NULL)" --limit 5000
 ```
+
+## Inspect a failure tick
+
+When the log already gives a raw tick and signal names, start here. This
+example runs from the repository root after building.
+
+```bash
+./build/smartwave tests/fixtures/basic.vcd context 20 clk valid ready state
+```
+
+At tick 20 (20 ns) the clock rises, both handshake signals are high, and
+`tb.state` reads `0011`. Its previous event was `0101` at tick 10 and its next
+event is `0101` at tick 25. The trace shows the final recorded value at that
+tick. It cannot establish simulator scheduling order between signals.
+
+- Pass a decimal raw tick. Convert physical time using the trace timescale.
+  A cycle number needs a clock and a cycle origin.
+- Each selector matches a full case-sensitive path first, then a unique
+  dot-separated suffix such as `u_inner.counter`. Repeated paths appear once.
+  `SIGNAL_AMBIGUOUS` lists up to five candidates in the hint. Resolve the
+  hierarchy before retrying. A missing name can return suggestions without
+  selecting any of them. SQL functions still require full paths.
+- The JSON contains `timescale`, `start_time`, `end_time`, `time`, and
+  `signals` in request order. Each signal includes its path, width, current
+  value fields and `event_time`, the last update at or before the tick.
+  Before the first update, `event_time`, `value_text` and `value_int` are null.
+  Recorded X/Z bits remain visible in `value_text`.
+- `before` and `after` contain chronological `[tick, value_text]` pairs
+  surrounding that update. Use `--around N` for up to N events per side
+  (default 1, zero for just the current value). `omitted_before` and
+  `omitted_after` count the remaining events.
+- FST uses a signal mask. VCD scans the file and stores only selected changes.
+  Trace bounds include VCD timestamp markers or FST header times, so they
+  can extend beyond the first and last changes reported by `info`.
+
+## Compare several signals across clock edges
+
+```bash
+./build/smartwave tests/fixtures/basic.vcd sample clk valid ready state data --compact
+```
+
+The result lists target paths and widths once in `signals`. Each row starts
+with the tick, followed by values in that order. For this trace the rows are
+`[[5,"0","0","0000","0x0"],[20,"1","1","0011","0x11"]]`. A missing initial
+value appears as JSON null. Each cell uses the last recorded update at or
+before the edge, including updates at that same tick.
+
+- `--edge` accepts `rising` (default), `falling` and `any`, using the SQL
+  `edges()` rules. The first clock assignment establishes the initial level.
+- `--begin T` and `--end T` are inclusive raw decimal ticks. `--limit N`
+  defaults to 32 rows and must be positive. `truncated` means another
+  qualifying edge exists. Sampling stops at that point.
+- `--compact` works with both `sample` and `context`, including neighboring
+  events. It renders fully known buses of 8 or more bits as lowercase hex
+  without leading zeros, prefixed with `0x`. Use the signal width for padding.
+  Values containing X/Z keep their full bit strings.
+
+## Reuse a parsed trace across processes
+
+Caching is opt-in. Use a private local directory outside the source tree.
+SmartWave creates the final directory with mode 0700 if its parent exists.
+
+```bash
+export SMARTWAVE_CACHE_DIR="$(mktemp -d)"
+./build/smartwave tests/fixtures/basic.vcd sample clk valid ready state
+./build/smartwave tests/fixtures/basic.vcd context 20 clk valid ready state
+```
+
+These two commands share a cache entry because the file path and selector
+list, including order and spelling, match. Changing time, edge or output
+format reuses the entry. SQL and commands that load the full trace share
+a separate entry. Set `SMARTWAVE_CACHE_DEBUG=1` to see hits and misses on
+stderr. Unset `SMARTWAVE_CACHE_DIR` to disable caching.
+
+The first query pays the write cost. Cache files contain waveform data and
+may be much larger than a compressed FST. Entries over 256 MiB are skipped.
+There is no automatic eviction across files or selector lists. Remove the
+private cache directory when finished. SmartWave checks source identity,
+size, modification and change times, format version and a checksum before
+reuse. Stale or damaged entries are rebuilt. If caching is unavailable the
+query still runs against the source.
 
 ## Performance (Release build, single thread)
 
@@ -178,27 +258,6 @@ cp -r ~/.local/share/SmartWave/skill/smartwave ~/.claude/skills/
 
 Now `smartwave` is on `$PATH` (assuming `~/.local/bin` is in `$PATH`) and
 any Claude session anywhere on your machine knows how to drive it.
-
-## Initial Scope
-
-The first version targets VCD input.
-
-Planned input support:
-
-- VCD parsing
-- Signal hierarchy extraction
-- Timescale extraction
-- Scalar and vector value changes
-- Unknown and high-impedance values: `x` and `z`
-- Reassembled bit-exploded buses where possible
-
-Out of scope for the first version:
-
-- FSDB, WLF, SHM, FST, or other non-VCD formats
-- GUI waveform rendering
-- Mutating or rewriting waveform files
-- Full protocol decoding
-- Full SQL database implementation from scratch
 
 ## SQL Model
 
@@ -469,11 +528,8 @@ LIMIT 100;
 
 ### 9. Valid and ready are both high
 
-This can be implemented later as a dedicated multi-signal interval function.
-For the first version, the engine should provide a higher-level search function
-instead of forcing users to write complex temporal joins.
-
-Proposed:
+Use the implemented `search_intervals()` function to find windows where both
+signals are high:
 
 ```sql
 SELECT *
@@ -523,40 +579,18 @@ Recommended SQL strategy:
 - SmartWave does not hide unknown values; `x`, `z`, and undefined values must
   remain visible in query results.
 
-## Current Status
+## Implementation status
 
-Implementation has started.
+SmartWave currently parses VCD and FST into an in-memory waveform model and
+provides read-only DuckDB SQL with JSON results. The `signals` and
+`waveform_info` tables are materialized. Waveform queries such as
+`value_at()`, `changes_of()`, `edges()`, `sample_on()`, and
+`search_intervals()` are implemented as table functions.
 
-Current MVP:
-
-- C++20/CMake project skeleton
-- Public headers under `include/smartwave/`, implementation files under `src/`
-- CLI split into `smartwave::run_cli()`
-- VCD header parsing for common `$timescale`, `$scope`, `$upscope`, and `$var`
-- Scalar and vector value-change parsing
-- In-memory waveform model
-- Per-signal change lists
-- `value_at()` using binary search
-- `snapshot()`
-- `changes_of()`
-- `intervals()`
-- `intervals_where()`
-- `first_change_after()`
-- `changed_between()`
-- JSON-producing CLI commands for the functions above
-- `--schema` command exposing the planned SQL tables and table functions
-- DuckDB embedded dependency wired through CMake
-- `DuckDbEngine` materializing `signals`, `changes`, and `waveform_info`
-- SQL query execution with JSON result output
-- CTest coverage for core waveform queries and representative CLI commands
-
-Not implemented yet:
-
-- DuckDB table functions
-- Bit-exploded bus reassembly
-- Extended VCD port states
-- Escaped identifier edge cases
-- External test framework integration such as Catch2 or GoogleTest
+Known limits include Linux x86_64 for the bundled DuckDB build, exact signal
+paths in SQL, no WLF/GHW/FSDB support, and no streaming query for waveforms that
+exceed available memory. See *What is not done yet* near the top of this README
+for the current feature gaps.
 
 ## Build
 
@@ -592,6 +626,5 @@ cmake -S . -B build -DSMARTWAVE_WITH_DUCKDB=OFF
 ./build/smartwave tests/fixtures/basic.vcd sql "SELECT * FROM waveform_info"
 ```
 
-The `sql` command currently supports ordinary SQL over the materialized
-`signals`, `changes`, and `waveform_info` tables. Waveform-specific table
-functions such as `value_at()` and `snapshot()` are still planned.
+The `sql` command supports ordinary SQL over the materialized `signals` and
+`waveform_info` tables, plus the waveform table functions documented above.

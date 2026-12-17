@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -141,8 +142,9 @@ int on_value_change_packed(void* user_data, std::uint64_t time, fstHandle handle
 
 } // namespace
 
-Waveform FstParser::parse(const std::filesystem::path& path) const {
-    void* ctx = ::fstReaderOpen(path.c_str());
+Waveform FstParser::parse(const std::filesystem::path& path, const std::vector<std::string>& selectors) const {
+    std::unique_ptr<void, decltype(&::fstReaderClose)> reader(::fstReaderOpen(path.c_str()), &::fstReaderClose);
+    void* ctx = reader.get();
     if (ctx == nullptr) {
         throw SmartWaveError(
             ErrorCode::FileNotFound,
@@ -235,12 +237,23 @@ Waveform FstParser::parse(const std::filesystem::path& path) const {
         }
     }
 
-    ::fstReaderSetFacProcessMaskAll(ctx);
+    if (selectors.empty()) {
+        ::fstReaderSetFacProcessMaskAll(ctx);
+    } else {
+        waveform = waveform.selected_catalog(selectors);
+        waveform.note_time(::fstReaderGetStartTime(ctx));
+        waveform.note_time(::fstReaderGetEndTime(ctx));
+        // The selected catalog has new IDs. Aliases share a handle and
+        // route to its last selected declaration, as in the VCD symbol map.
+        for (const auto& signal : waveform.signals()) {
+            const auto handle = static_cast<fstHandle>(std::stoul(signal.symbol));
+            parse_ctx.handle_to_signal_id.at(handle - 1) = signal.id;
+            ::fstReaderSetFacProcessMask(ctx, handle);
+        }
+    }
     ::fstReaderIterBlocks3(
         ctx, on_value_change, on_value_change_varlen, on_value_change_packed,
         &parse_ctx, nullptr);
-
-    ::fstReaderClose(ctx);
 
     waveform.finalize();
     return waveform;

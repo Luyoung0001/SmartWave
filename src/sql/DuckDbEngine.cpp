@@ -655,25 +655,6 @@ duckdb::unique_ptr<duckdb::FunctionData> edges_bind(
     return bind;
 }
 
-bool edge_matches(const std::string& edge_type, const Value& previous, const Value& current) {
-    if (values_equal(previous, current)) {
-        return false;
-    }
-    if (edge_type == "any") {
-        return true;
-    }
-    if (!previous.int_value.has_value() || !current.int_value.has_value()) {
-        return false;
-    }
-    if (edge_type == "rising") {
-        return *previous.int_value == 0 && *current.int_value == 1;
-    }
-    if (edge_type == "falling") {
-        return *previous.int_value == 1 && *current.int_value == 0;
-    }
-    return false;
-}
-
 void edges_function(duckdb::ClientContext&, duckdb::TableFunctionInput& data,
                     duckdb::DataChunk& output) {
     auto& state = data.global_state->Cast<EdgesState>();

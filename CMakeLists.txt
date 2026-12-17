@@ -109,6 +109,7 @@ target_compile_options(smartwave_core
 
 add_library(smartwave_cli
     src/cli/Cli.cpp
+    src/cli/WaveformCache.cpp
 )
 
 target_link_libraries(smartwave_cli
@@ -172,6 +173,18 @@ install(DIRECTORY .claude/skills/smartwave
 )
 
 enable_testing()
+
+add_test(
+    NAME cli_context
+    COMMAND ${CMAKE_COMMAND} -DSMARTWAVE=$<TARGET_FILE:smartwave>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_context.cmake
+)
+
+add_test(
+    NAME cli_sample_cache
+    COMMAND ${CMAKE_COMMAND} -DSMARTWAVE=$<TARGET_FILE:smartwave>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_sample_cache.cmake
+)
 
 add_executable(smartwave_core_tests
     tests/test_waveform_core.cpp

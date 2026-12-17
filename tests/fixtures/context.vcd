@@ -1,0 +1,25 @@
+$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$scope module a $end
+$var wire 1 ! clock_alias $end
+$var wire 1 " ready $end
+$upscope $end
+$scope module b $end
+$var wire 1 # ready $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+$dumpvars
+0!
+0#
+$end
+#5
+1!
+x"
+#10
+0"
+1"
+#15
+z"
+#20

@@ -1,4 +1,5 @@
 #include "smartwave/core/Waveform.hpp"
+#include "smartwave/core/Error.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -203,6 +204,25 @@ bool values_equal(const Value& left, const Value& right) {
     return left.text == right.text;
 }
 
+bool edge_matches(const std::string& edge_type, const Value& previous, const Value& current) {
+    if (values_equal(previous, current)) {
+        return false;
+    }
+    if (edge_type == "any") {
+        return true;
+    }
+    if (!previous.int_value.has_value() || !current.int_value.has_value()) {
+        return false;
+    }
+    if (edge_type == "rising") {
+        return *previous.int_value == 0 && *current.int_value == 1;
+    }
+    if (edge_type == "falling") {
+        return *previous.int_value == 1 && *current.int_value == 0;
+    }
+    return false;
+}
+
 void Waveform::set_timescale(std::string text) {
     timescale_ = std::move(text);
 }
@@ -214,6 +234,52 @@ void Waveform::add_signal(Signal signal) {
     path_to_id_[signal.path] = id;
     signals_.push_back(std::move(signal));
     changes_by_signal_.emplace_back();
+}
+
+Waveform Waveform::selected_catalog(const std::vector<std::string>& selectors) const {
+    Waveform selected;
+    selected.set_timescale(timescale_);
+    for (const auto& selector : selectors) {
+        const bool exact = find_signal(selector) != nullptr;
+        const auto suffix = "." + selector;
+        const Signal* match = nullptr;
+        std::size_t count = 0;
+        std::string candidates;
+        for (const auto& signal : signals_) {
+            if (exact ? signal.path != selector : !signal.path.ends_with(suffix)) {
+                continue;
+            }
+            match = &signal;
+            if (++count <= 5) {
+                if (count > 1) candidates += ", ";
+                candidates += signal.path;
+            }
+        }
+        if (!match) {
+            const auto leaf = selector.substr(selector.rfind('.') + 1);
+            std::string suggestions;
+            std::size_t suggested = 0;
+            for (const auto& signal : signals_) {
+                if (leaf.empty() || signal.name.find(leaf) == std::string::npos) continue;
+                if (!suggestions.empty()) suggestions += ", ";
+                suggestions += signal.path;
+                if (++suggested == 5) break;
+            }
+            throw SmartWaveError(ErrorCode::SignalNotFound, "signal not found: " + selector,
+                suggestions.empty() ? "Check spelling and case, or query the signals table with LIKE and LIMIT."
+                                    : "Check these possible paths: " + suggestions);
+        }
+        if (count > 1) {
+            throw SmartWaveError(ErrorCode::SignalAmbiguous,
+                selector + " matches " + std::to_string(count) + " signals",
+                (exact ? "Duplicate paths in the trace: " : "Use a full path: ") +
+                candidates + (count > 5 ? ", ..." : ""));
+        }
+        if (!selected.find_signal(match->path)) {
+            selected.add_signal(*match);
+        }
+    }
+    return selected;
 }
 
 void Waveform::add_change(std::uint64_t time, std::string_view symbol, std::string_view value_text) {
@@ -249,15 +315,19 @@ void Waveform::add_change_value_by_id(std::uint64_t time, std::uint32_t signal_i
     }
     changes.push_back(std::move(change));
 
-    if (!saw_change_) {
+    note_time(time);
+    ++change_count_;
+}
+
+void Waveform::note_time(std::uint64_t time) {
+    if (!saw_time_) {
         start_time_ = time;
         end_time_ = time;
-        saw_change_ = true;
+        saw_time_ = true;
     } else {
         start_time_ = std::min(start_time_, time);
         end_time_ = std::max(end_time_, time);
     }
-    ++change_count_;
 }
 
 void Waveform::finalize() {

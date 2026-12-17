@@ -1,9 +1,9 @@
 ---
 name: smartwave
-description: Query VCD or FST simulation waveforms (RTL traces) via SQL using the SmartWave CLI. Apply whenever the user is debugging a hardware simulation trace, mentions a .vcd / .fst file, asks about signal values, clock edges, valid/ready handshakes, state-machine transitions, when a signal first equalled a value, or any question that would normally be answered by opening GTKWave. Prefer SmartWave over reading the trace as plain text — VCD/FST files are dense binary or sparse-event formats that are not human-readable, but SmartWave answers structured queries on them in one CLI call.
+description: Debug VCD or FST waveforms with SmartWave. Inspect a failure tick with context, sample several signals on clock edges, or locate handshakes and state transitions with SQL.
 ---
 
-# SmartWave: query VCD/FST waveforms via SQL
+# SmartWave for VCD/FST debug
 
 ## When to use this skill
 
@@ -12,25 +12,52 @@ Activate this skill when:
 - The user asks any question about a hardware simulation trace: signal value at time T, when a signal first reached value V, edge counts, handshake windows, state-machine entries, etc.
 - The user mentions Verilator, iverilog, GTKWave, FSDB, or RTL debug.
 
-**Do not** open the file as text and grep through it — VCD is line-based but has 471k+ lines for typical traces, and FST is binary. Always go through `smartwave`.
+Use SmartWave to interpret sparse VCD changes and binary FST data.
 
-## Bootstrap — run these two commands first
+## Choose the first query
 
-Every session starts the same way:
+If a log or assertion gives a raw tick and names, go straight to `context`.
+Use `./build/smartwave` from the source checkout if the CLI is not on PATH.
 
 ```bash
-# 1. Get the canonical schema: tables, table_functions, error codes,
-#    response shape. This is the single source of truth — never guess
-#    function names or column types.
-smartwave --schema
-
-# 2. Get the trace's basic facts.
-smartwave path/to/trace.vcd info
-# Or for FST input (auto-detected by extension):
-smartwave path/to/trace.fst info
+smartwave trace.fst context 20000 clk valid ready u_inner.state
 ```
 
-`info` returns timescale, start/end time, signal count, change count. Always run it before any analytical query so you know the time window.
+This returns the time bounds, timescale and one entry per selected path.
+Check the resolved paths. Exact names win, then unique dot-separated suffixes.
+Read `event_time` as the last update at or before the requested tick. Null
+means there is no recorded value yet. X/Z bits remain visible in `value_text`.
+`before` and `after` list [tick, value_text] pairs around that update, oldest
+first. The default is one per side. Use `--around 0` for current values only,
+or `--around 3` for more history. Check `omitted_before` and `omitted_after`.
+For changes at the same tick, the last update wins. Do not infer simulator
+scheduling order across signals.
+
+For several cycles of a handshake or pipeline, use one bounded query.
+
+```bash
+smartwave trace.fst sample clk valid ready u_inner.state --begin 19000 --end 21000 --limit 12 --compact
+```
+
+Each row contains the raw tick then values in `signals` order. The default
+edge is rising. Use `--edge falling` or `--edge any` when appropriate. Bounds
+are inclusive. Null means no update yet. The final recorded value at each
+tick may differ from the value seen by a pre-edge assertion.
+
+Prefer `--compact` on `context` and `sample` for wide buses. Known values of
+8 bits or more become 0x-prefixed hex. Preserve X/Z bit strings as returned.
+When `SMARTWAVE_CACHE_DIR` is configured, keep the same selector spelling
+and order across follow-ups to reuse the parsed data. The cache persists
+waveform data on disk and is disabled by default.
+
+If physical time needs conversion, get the timescale from `smartwave trace.vcd info`
+once. Use decimal raw ticks for `context`. Map cycle numbers to clock edges
+using the testbench's cycle origin. For an unknown failure time, use SQL to
+locate it first.
+
+When the schema is needed, run `smartwave --schema` once and reuse its output
+for later queries in the same context. Do not repeat it after an ordinary query
+error unless the error suggests a schema or function-signature mismatch.
 
 ## Response envelope
 
@@ -55,7 +82,8 @@ Every failure returns (with exit code 1):
 }
 ```
 
-Always parse the JSON; never try to scrape stderr. The `truncated` flag means you hit the row cap (`--limit N`, default 10000).
+Parse JSON from stdout. `truncated` means more rows exist. The default limit
+is 32 for `sample` and 10000 for SQL.
 
 ## SQL building blocks
 
@@ -84,6 +112,41 @@ Ten C++ table functions (parameters are **literals only** — see Gotchas):
 `predicate` grammar (the only sub-language SmartWave parses): `PATH op LITERAL [AND PATH op LITERAL]*`, op ∈ `{=, !=}`, literals are decimal / `0x...` / `0b...` / `x` / `z`. No `OR`, no `>`/`<`, no parens.
 
 End times accept `NULL` to mean "to the end of the trace". Times are **BIGINT**, signal paths are exact-match VARCHAR.
+
+## Debugging from existing context
+
+Use the failing test, simulator log, assertion, or user description to form a
+specific hypothesis before querying. Extract any known cycle, timestamp,
+signal name, expected value, and observed value. Keep those facts separate from
+what the waveform still needs to confirm.
+
+1. Reuse the trace metadata and full paths from `context` when available.
+2. Resolve any remaining names with a narrow catalog query. Prefer a distinctive
+   hierarchy or suffix over listing every signal:
+
+   ```sql
+   SELECT path, width, type
+   FROM signals
+   WHERE path LIKE '%distinctive_name%'
+   ORDER BY path
+   LIMIT 30
+   ```
+
+3. Query the smallest useful time window around the suspected failure. For
+   synchronous logic, use `sample_on()` to compare related signals at clock
+   edges. For level conditions such as valid/ready or error flags, use
+   `search_intervals()`.
+4. Return only the columns needed to check the hypothesis, and add SQL `LIMIT`
+   when listing events. If `truncated` is true, narrow the time range or
+   aggregate before asking for more rows.
+5. Report the observed timestamps and values, state whether they support the
+   hypothesis, and keep unknown (`x`/`z`) values distinct from `0` and `1`.
+   Do not infer a cause from signal names alone.
+
+Avoid dumping `snapshot()` or raw changes for the full trace as a first query.
+Without a cache hit, each CLI invocation parses the waveform again, so combine
+related evidence in one focused SQL statement when the relevant paths and time
+range are already known.
 
 ## Canonical query patterns
 
@@ -161,7 +224,8 @@ When a query fails, look at `error.code`:
 
 | Code | Recovery |
 |---|---|
-| `SIGNAL_NOT_FOUND` | Run `SELECT path FROM signals WHERE path LIKE '%hint%'` to find the actual path. Paths are case-sensitive and exact-match. |
+| `SIGNAL_AMBIGUOUS` | Check the candidate paths in the hint against the failing instance. Retry with the full path only when the instance is clear. |
+| `SIGNAL_NOT_FOUND` | Check suggested paths against the RTL. Try a unique suffix with `context` or use `SELECT path FROM signals WHERE path LIKE '%hint%' LIMIT 20`. |
 | `SQL_PREDICATE_ERROR` | The predicate string is malformed; check grammar (`PATH op LIT [AND ...]`, op is `=` or `!=`). |
 | `SQL_WRITE_REJECTED` / `SQL_MULTI_STATEMENT` | SmartWave is read-only single-statement; submit one `SELECT` or `EXPLAIN` at a time. |
 | `SQL_EXECUTION_ERROR` with "lateral join column parameters" | Stop trying to pass column refs to a table function. Use `sample_on(...)` for "value of X at every edge of Y", or `search_intervals(...)` for multi-signal time-window search. |
@@ -173,7 +237,7 @@ The `hint` field always contains a recovery suggestion — read it before retryi
 ## Gotchas
 
 1. **Table-function arguments are literals only.** DuckDB does not allow column references as table-function parameters. If you find yourself wanting `value_at(s.path, e.time)` inside a `JOIN`, you need `sample_on()` or `search_intervals()` instead.
-2. **Signal paths are exact match.** `tb.state` is not the same as `TOP.tb.state` (Verilator wraps everything under a `TOP` scope; iverilog does not). Always confirm against `SELECT path FROM signals` for the specific trace.
+2. **SQL requires exact paths.** Reuse the full paths from `context` or the signal catalog, including any `TOP` prefix.
 3. **End time `NULL` means "to end of trace".** Begin time defaults to 0 if `NULL`. Both are BIGINT.
 4. **`x` and `z` are unknown bits, not strings.** Use bare `x` / `z` in `search_intervals` predicates: `'cpu.flag = x'`. For `intervals_where`, pass the string `'x'`.
 5. **`edges()` only fires for width-1 or 0/1 integer values.** For multi-bit buses use `changes_of()` and filter by value transitions yourself, or use `sample_on()` for synchronous sampling.

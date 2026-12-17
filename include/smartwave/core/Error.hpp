@@ -18,6 +18,7 @@ enum class ErrorCode {
     SqlPredicateError,  // search_intervals(): predicate string was malformed
     SqlExecutionError,  // DuckDB returned an error while running the query
     InternalError,      // Catch-all; bug to be reported
+    SignalAmbiguous,    // More than one declaration matches a context selector
 };
 
 const char* error_code_name(ErrorCode code);
