@@ -111,6 +111,7 @@ add_library(smartwave_cli
     src/cli/Cli.cpp
     src/cli/ClockQuery.cpp
     src/cli/QueryTime.cpp
+    src/cli/WaveformDiff.cpp
     src/cli/WaveformCache.cpp
 )
 
@@ -186,6 +187,12 @@ add_test(
     NAME cli_clock
     COMMAND ${CMAKE_COMMAND} -DSMARTWAVE=$<TARGET_FILE:smartwave>
             -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_clock.cmake
+)
+
+add_test(
+    NAME cli_diff
+    COMMAND ${CMAKE_COMMAND} -DSMARTWAVE=$<TARGET_FILE:smartwave>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_diff.cmake
 )
 
 add_test(

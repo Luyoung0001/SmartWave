@@ -144,8 +144,13 @@ std::string sql_schema_json() {
   "defaults":"Rising edges, inclusive decimal tick bounds, positive limit (default 32). Same selectors as context.",
   "response":"timescale, clock, edge, signals[{path,width}], rows[[tick,...values]], row_count, truncated. Values follow signals order. Null before first update, last value at each tick wins."
 },
-"compact":"For context and sample, --compact renders known buses of 8+ bits as 0x hex. X/Z remain bit strings.",
-"cache":"Set SMARTWAVE_CACHE_DIR to a private local directory to reuse parsed waveforms across queries with the same ordered selectors. Disabled by default.",
+"timeline":{
+  "usage":["smartwave <file> context --clock CLK --cycle N <signal>... --timeline [--around-cycles N]","smartwave <file> find --clock CLK --where EXPR [signals...] --timeline [--around-cycles N]"],
+  "response":"timeline is null on a miss, otherwise {anchor_cycle,anchor_time,events:[{time,delta_ticks,sample_cycle,delta_cycles,changes:[{path,from,to}]}]}. Offsets are signed relative to the requested edge or confirmation of the first matching run.",
+  "window":"Each displayed cycle includes changes since the preceding selected edge, clipped at --begin and reset release. --phase after includes that sample tick, before excludes it. Pulses may disappear before sampling. A null from marks the first assignment. Equal-tick paths are in column order with no implied causal order."
+},
+"compact":"For context, sample, find and diff, --compact renders known buses of 8+ bits as 0x hex. X/Z remain bit strings.",
+"cache":"Set SMARTWAVE_CACHE_DIR to a private local directory to reuse signals across context, sample, find and diff queries in any order. A missing signal requires another VCD scan. Full-trace queries share a separate entry. SMARTWAVE_CACHE_DEBUG=1 reports reuse on stderr. Disabled by default.",
 "response_format":{
   "shape":"{\"columns\":[{name,type}],\"rows\":[...],\"row_count\":N,\"truncated\":bool}",
   "default_row_limit":10000,

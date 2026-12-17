@@ -288,6 +288,16 @@ Waveform Waveform::selected_catalog(const std::vector<std::string>& selectors) c
     return selected;
 }
 
+std::vector<std::uint32_t> Waveform::pending_signals(const RestoreSignal& restore) {
+    std::vector<std::uint32_t> pending;
+    // The last selected alias owns the events. All aliases read them through changes_for_symbol.
+    for (const auto& signal : signals_) {
+        if (symbol_to_id_.at(signal.symbol) != signal.id) continue;
+        if (!restore || !restore(*this, signal)) pending.push_back(signal.id);
+    }
+    return pending;
+}
+
 void Waveform::add_change(std::uint64_t time, std::string_view symbol, std::string_view value_text) {
     const auto it = symbol_to_id_.find(std::string(symbol));
     if (it == symbol_to_id_.end()) {

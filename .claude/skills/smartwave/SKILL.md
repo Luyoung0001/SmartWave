@@ -1,6 +1,6 @@
 ---
 name: smartwave
-description: Debug VCD or FST waveforms with SmartWave. Inspect a failure time or cycle, sample signals on clock edges, and find the first stall, change or X/Z.
+description: Debug VCD or FST waveforms with SmartWave. Inspect a failure time or cycle, check cross-cycle conditions, and compare passing and failing traces.
 ---
 
 # SmartWave for VCD/FST debug
@@ -46,9 +46,13 @@ tick may differ from the value seen by a pre-edge assertion.
 
 Prefer `--compact` on `context`, `sample` and `find` for wide buses. Known values of
 8 bits or more become 0x-prefixed hex. Preserve X/Z bit strings as returned.
-When `SMARTWAVE_CACHE_DIR` is configured, keep the same selector spelling
-and order across follow-ups to reuse the parsed data. The cache persists
-waveform data on disk and is disabled by default.
+For repeated queries, reuse one private `SMARTWAVE_CACHE_DIR` across CLI
+processes when local storage of waveform data is appropriate. Caching is
+disabled by default. Follow-ups can reorder or drop signals, switch between
+full paths and unique suffixes, and add signals as the hypothesis evolves.
+Group new signals in one query when possible because any missing signal
+requires another scan of the VCD. FST reads only the missing handles.
+Set `SMARTWAVE_CACHE_DEBUG=1` to see reuse counts on stderr.
 
 Use physical times such as `20ns` or `0.25us` directly in native commands.
 They must land on exact ticks. JSON output and SQL use raw ticks. Use
@@ -61,7 +65,8 @@ For a known cycle or a synchronous failure hypothesis, use one command.
 smartwave trace.fst context --clock clk --cycle 1250 --around-cycles 5 valid ready data --phase before
 smartwave trace.fst find --clock clk --where 'valid && !ready' --consecutive 10 --first data
 smartwave trace.fst find --clock clk --after-reset rst_n --unknown data
-smartwave trace.fst find --clock clk --where 'valid && !ready && changed(data)'
+smartwave trace.fst find --clock clk --phase before --where 'prev(valid) && !prev(ready) && changed(data)'
+smartwave trace.fst find --clock clk --where 'actual != prev(expected, 2)'
 ```
 
 - Verify the clock, edge, phase and cycle origin against the testbench.
@@ -73,12 +78,48 @@ smartwave trace.fst find --clock clk --where 'valid && !ready && changed(data)'
 - Cycle context and find rows are `[cycle,tick,values...]` in `signals` order.
   The default window includes two edges on each side. For a run, report both
   `match.time` (start) and `match.confirmed_time` (center of the window).
-  `match:null` means no sampled match within the bounds. Check inter-edge
-  activity separately with `changes` or SQL.
+  `match:null` means no sampled match within the bounds. Use cycle context
+  with `--timeline` for a suspected pulse between samples.
 - Join terms using `&&`. Use `state == 0x3`, `!ready` (zero), `valid` (one),
   `unknown(data)` (X/Z) or `changed(data)` (different from the previous
-  sample). Check whether the previous edge was already stalled before
-  reporting a protocol violation. Missing samples do not count as X/Z.
+  sample). To check data retention, test the previous stall. The first
+  stalled sample can legally carry new data after a successful transfer.
+- Compare equal-width signals or use `prev(name, N)` on either side.
+  `prev(name)` defaults to one edge back. Inspect `evidence` for the
+  referenced samples at the start of the run. History can precede
+  `--begin` and is cleared by reset with `--after-reset`. Missing or X/Z
+  operands fail both `==` and `!=`. Use `unknown(name)` for recorded X/Z.
+- `rose(req)` and `fell(req)` test known one-bit transitions.
+  `stable(data, 3)` requires three identical known samples including this one.
+
+To explain a failure, include the relevant signals from the RTL and add
+`--timeline` to `find` or cycle `context`.
+
+```bash
+smartwave trace.fst find --clock clk --phase before --where 'prev(valid) && !prev(ready) && changed(data)' expected --timeline --compact
+smartwave trace.fst context --clock clk --cycle 1250 valid ready data --timeline --around-cycles 3
+```
+
+Read `timeline.events` in tick order. Report the paths, `from` and `to`,
+and signed `delta_ticks` and `delta_cycles` relative to the requested edge
+or confirmation edge. `sample_cycle` groups changes leading into that
+sample, including short pulses that disappear before sampling. A null
+`from` means first assignment. Changes on different paths at the same
+tick have no established order. Treat timing as evidence and check the
+RTL before attributing a cause.
+
+For a regression with two traces, align by clock and reset.
+
+```bash
+smartwave diff pass.fst fail.vcd --clock clk --after-reset rst_n --signals valid ready data state --first --phase before
+```
+
+Check both resolved paths and the cycle origin. Each side has its own tick
+and timescale. Inspect `first_difference` and the surrounding `rows`.
+Distinguish a value mismatch from an extra edge on one side. `no_edges`
+and `incomplete` cannot establish equality. X/Z compare literally in diff.
+An equal result applies only to sampled signals at aligned cycles. Timestamp
+differences alone do not trigger a mismatch.
 
 When the schema is needed, run `smartwave --schema` once and reuse its output
 for later queries in the same context. Do not repeat it after an ordinary query
@@ -168,7 +209,7 @@ what the waveform still needs to confirm.
    Do not infer a cause from signal names alone.
 
 Avoid dumping `snapshot()` or raw changes for the full trace as a first query.
-Without a cache hit, each CLI invocation parses the waveform again, so combine
+With caching disabled, each CLI invocation parses the waveform again, so combine
 related evidence in one focused query when the relevant paths and time
 range are already known.
 

@@ -1,6 +1,7 @@
 #include "smartwave/cli/Cli.hpp"
 #include "ClockQuery.hpp"
 #include "WaveformCache.hpp"
+#include "WaveformDiff.hpp"
 #include "QueryTime.hpp"
 
 #include "smartwave/core/Error.hpp"
@@ -34,12 +35,16 @@ void print_usage() {
         << "  smartwave <file> sample <clock> <signal>... [--begin T] [--end T] [--limit N] (default 32 rows)\n"
         << "  smartwave <file> find --clock CLK (--where EXPR | --unknown SIGNAL) [signals...]\n"
         << "    [--first] [--consecutive N] [--begin T] [--end T] [--around-cycles N]\n"
-        << "    First match only. Join terms with &&, e.g. 'valid && !ready && changed(data)'.\n"
-        << "    Terms also accept unknown(bus), state == 3 and state != 0x2.\n"
-        << "  Cycle context and find: [--cycle-base 0|1] [--after-reset RST [--reset-active low|high]]\n"
+        << "    First match only. Join with &&, e.g. 'prev(valid) && !prev(ready) && changed(data)'.\n"
+        << "    Use rose(req), fell(ack), stable(bus, 3), unknown(bus), state == 3 or data != prev(expected, 2).\n"
+        << "  smartwave diff <left> <right> --clock CLK --signals <signal>... [--first] [--around-cycles N]\n"
+        << "    Compare aligned cycles. Report the first value mismatch or missing edge with both timestamps.\n"
+        << "  Cycle context, find and diff: [--cycle-base 0|1] [--after-reset RST [--reset-active low|high]]\n"
         << "    Default cycle 0, 2 edges per side, active-low reset. Rows: [cycle,tick,values...].\n"
+        << "  Cycle context and find: --timeline groups signal changes by tick, including inter-edge pulses.\n"
+        << "    Offsets are relative to the requested cycle or the edge confirming the match.\n"
         << "  Clock queries: [--edge rising|falling|any] (default rising). Sample rows: [tick,values...].\n"
-        << "  context/sample/find: [--phase before|after] (strictly earlier or final at tick, default after)\n"
+        << "  context/sample/find/diff: [--phase before|after] (strictly earlier or final at tick, default after)\n"
         << "    [--compact] for hex buses. Signals accept unique suffixes. Times: decimal ticks or 1.5ns, 2us, etc.\n"
         << "    Set SMARTWAVE_CACHE_DIR to reuse parsed traces.\n"
         << "  smartwave <file.vcd> list\n"
@@ -354,13 +359,23 @@ void cmd_changed_between(const Waveform& waveform, std::uint64_t begin, std::uin
 }
 
 Waveform parse_waveform(const std::filesystem::path& file, const std::vector<std::string>& selectors = {}) {
-    WaveformCache cache(file, selectors);
-    if (auto cached = cache.load()) return std::move(*cached);
+    WaveformCache cache(file);
+    if (selectors.empty()) {
+        if (auto cached = cache.load()) return std::move(*cached);
+    }
     auto ext = file.extension().string();
     for (auto& ch : ext) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     }
-    auto waveform = ext == ".fst" ? FstParser{}.parse(file, selectors) : VcdParser{}.parse(file, selectors);
+    auto parse = [&](const Waveform::RestoreSignal& restore) {
+        return ext == ".fst" ? FstParser{}.parse(file, selectors, restore) : VcdParser{}.parse(file, selectors, restore);
+    };
+    auto waveform = parse([&](Waveform& selected, const Signal& signal) { return cache.restore(selected, signal); });
+    // A writer may have replaced the trace while cached and fresh events were being combined.
+    if (!cache.unchanged()) {
+        waveform = Waveform{};
+        return parse({});
+    }
     cache.save(waveform);
     return waveform;
 }
@@ -450,6 +465,50 @@ void cmd_context(const std::string& file, int argc, char** argv) {
     std::cout << "]}\n";
 }
 
+void print_timeline(const Waveform& waveform, const ClockQuery& query, const ClockEdges& edges,
+                    const ClockResult& result) {
+    std::cout << ",\"timeline\":";
+    if (!result.match) {
+        std::cout << "null";
+        return;
+    }
+    const auto anchor = result.match->confirmed;
+    std::cout << "{";
+    print_json_u64_field("anchor_cycle", anchor.cycle);
+    print_json_u64_field("anchor_time", anchor.time);
+    std::cout << "\"events\":[";
+    auto print_delta = [](const char* key, std::uint64_t value, std::uint64_t origin) {
+        std::cout << "\"" << key << "\":";
+        if (value < origin) std::cout << "-" << (origin - value);
+        else std::cout << (value - origin);
+        std::cout << ",";
+    };
+    std::optional<std::uint64_t> tick;
+    visit_timeline(waveform, query, edges, result,
+        [&](ClockEdge row, const Signal& signal, const Value* prior, const Change& change) {
+            if (tick != change.time) {
+                if (tick) std::cout << "]},";
+                tick = change.time;
+                std::cout << "{";
+                print_json_u64_field("time", change.time);
+                print_delta("delta_ticks", change.time, anchor.time);
+                print_json_u64_field("sample_cycle", row.cycle);
+                print_delta("delta_cycles", row.cycle, anchor.cycle);
+                std::cout << "\"changes\":[";
+            } else {
+                std::cout << ",";
+            }
+            std::cout << "{";
+            print_json_string_field("path", signal.path);
+            if (prior) print_json_string_field("from", display_value(*prior, query.compact));
+            else std::cout << "\"from\":null,";
+            print_json_string_field("to", display_value(change.value, query.compact), false);
+            std::cout << "}";
+        });
+    if (tick) std::cout << "]}";
+    std::cout << "]}";
+}
+
 void cmd_clock(const std::string& file, ClockMode mode, int argc, char** argv) {
     const auto query = parse_clock_query(mode, argc, argv);
     const auto waveform = parse_waveform(file, query.selectors);
@@ -525,7 +584,108 @@ void cmd_clock(const std::string& file, ClockMode mode, int argc, char** argv) {
         for (const auto& row : result.rows) print_row(row);
     }
     std::cout << "],\"row_count\":" << count
-              << ",\"truncated\":" << (truncated ? "true" : "false") << "}\n";
+              << ",\"truncated\":" << (truncated ? "true" : "false");
+    if (!result.evidence.empty()) {
+        std::cout << ",\"evidence\":[";
+        count = 0;
+        for (const auto& row : result.evidence) print_row(row);
+        std::cout << "]";
+    }
+    if (query.timeline) print_timeline(waveform, query, edges, result);
+    std::cout << "}\n";
+}
+
+void print_diff_side(const std::optional<std::uint64_t>& time, const std::vector<const Value*>& values, bool compact) {
+    if (!time) {
+        std::cout << "null";
+        return;
+    }
+    std::cout << "{\"time\":" << *time << ",\"values\":[";
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i) std::cout << ",";
+        if (values[i]) std::cout << "\"" << json_escape(display_value(*values[i], compact)) << "\"";
+        else std::cout << "null";
+    }
+    std::cout << "]}";
+}
+
+void cmd_diff(int argc, char** argv) {
+    const auto query = parse_clock_query(ClockMode::Diff, argc, argv);
+    auto load = [&](const std::string& file) {
+        try {
+            return parse_waveform(file, query.selectors);
+        } catch (const SmartWaveError& error) {
+            throw SmartWaveError(error.code(), file + ": " + error.message(), error.hint());
+        }
+    };
+    const auto left = load(argv[2]);
+    const auto right = load(argv[3]);
+    const auto result = compare_waveforms(left, right, query);
+    const auto status = result.first_cycle ? "different" : !result.compared_cycles ? "no_edges"
+        : result.missing_samples ? "incomplete" : "equal";
+    std::cout << "{";
+    print_json_string_field("status", status);
+    print_json_string_field("alignment", "cycle");
+    print_json_string_field("edge", query.edge);
+    print_json_string_field("phase", query.before ? "before" : "after");
+    print_json_u64_field("cycle_base", query.base);
+    print_json_u64_field("compared_cycles", result.compared_cycles);
+    std::cout << "\"missing_samples\":" << (result.missing_samples ? "true" : "false") << ",";
+    auto print_trace = [&](const Waveform& wave, const std::string& file, std::optional<std::uint64_t> release) {
+        std::cout << "{";
+        print_json_string_field("file", file);
+        print_json_string_field("clock", wave.signals().front().path);
+        if (release) {
+            print_json_string_field("reset", wave.resolve_selector(query.reset).path);
+            print_json_string_field("reset_active", query.active_high ? "high" : "low");
+            print_json_u64_field("release_time", *release);
+        }
+        if (wave.has_timescale()) print_json_string_field("timescale", wave.timescale(), false);
+        else std::cout << "\"timescale\":null";
+        std::cout << "}";
+    };
+    std::cout << "\"left\":";
+    print_trace(left, argv[2], result.left_release);
+    std::cout << ",\"right\":";
+    print_trace(right, argv[3], result.right_release);
+    std::cout << ",\"signals\":[";
+    for (std::size_t i = 0; i < result.signals.size(); ++i) {
+        if (i) std::cout << ",";
+        const auto& signal = result.signals[i];
+        std::cout << "{";
+        print_json_string_field("selector", signal.selector);
+        print_json_string_field("left", signal.left->path);
+        print_json_string_field("right", signal.right->path);
+        print_json_u64_field("width", signal.left->width, false);
+        std::cout << "}";
+    }
+    std::cout << "],\"first_difference\":";
+    if (result.first_cycle) {
+        const auto& first = result.rows[*result.first_cycle - result.rows.front().cycle];
+        std::cout << "{";
+        print_json_u64_field("cycle", first.cycle);
+        print_json_string_field("reason", !first.left_time ? "left_ended" : !first.right_time ? "right_ended" : "value");
+        std::cout << "\"signals\":[";
+        for (std::size_t i = 0; i < result.differences.size(); ++i) {
+            if (i) std::cout << ",";
+            std::cout << "\"" << json_escape(result.signals[result.differences[i]].selector) << "\"";
+        }
+        std::cout << "]}";
+    } else {
+        std::cout << "null";
+    }
+    std::cout << ",\"rows\":[";
+    bool comma = false;
+    for (const auto& row : result.rows) {
+        if (comma) std::cout << ",";
+        comma = true;
+        std::cout << "{\"cycle\":" << row.cycle << ",\"left\":";
+        print_diff_side(row.left_time, row.left, query.compact);
+        std::cout << ",\"right\":";
+        print_diff_side(row.right_time, row.right, query.compact);
+        std::cout << "}";
+    }
+    std::cout << "],\"row_count\":" << result.rows.size() << "}\n";
 }
 
 void cmd_sql(const Waveform& waveform, const std::string& sql, std::uint64_t row_limit) {
@@ -550,6 +710,10 @@ int run_cli(int argc, char** argv) {
         }
 
         const std::string file = argv[1];
+        if (file == "diff") {
+            cmd_diff(argc, argv);
+            return 0;
+        }
         if (argc < 3) {
             print_usage();
             return 1;

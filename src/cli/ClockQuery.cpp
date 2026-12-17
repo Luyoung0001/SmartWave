@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <charconv>
 #include <cctype>
+#include <functional>
 #include <limits>
+#include <queue>
 #include <unordered_set>
 
 namespace smartwave {
@@ -27,33 +29,67 @@ std::string_view trim(std::string_view text) {
     return text;
 }
 
-Condition parse_term(std::string_view term) {
-    auto name = term;
-    Test test = Test::Equal;
-    std::uint64_t target = 1;
-    if ((term.starts_with("changed(") || term.starts_with("unknown(")) && term.ends_with(')')) {
-        test = term.starts_with("changed(") ? Test::Changed : Test::Unknown;
-        name = trim(term.substr(8, term.size() - 9));
-    } else if (term.starts_with('!')) {
-        name = trim(term.substr(1));
-        target = 0;
-    } else if (const auto pos = term.find_first_of("!="); pos != term.npos) {
-        if (term.substr(pos, 2) == "!=") test = Test::NotEqual;
-        else if (term.substr(pos, 2) != "==") invalid_condition(term);
-        name = trim(term.substr(0, pos));
-        auto literal = trim(term.substr(pos + 2));
-        int base = 10;
-        if (literal.starts_with("0x") || literal.starts_with("0X")) base = 16;
-        if (literal.starts_with("0b") || literal.starts_with("0B")) base = 2;
-        if (base != 10) literal.remove_prefix(2);
-        const auto last = literal.data() + literal.size();
-        const auto [end, ec] = std::from_chars(literal.data(), last, target, base);
-        if (ec != std::errc{} || end != last) invalid_condition(term);
-    }
+std::string signal_name(std::string_view name) {
+    name = trim(name);
     if (name.empty() || !std::all_of(name.begin(), name.end(), [](unsigned char c) {
             return std::isalnum(c) || std::string_view("_.$[]:").find(c) != std::string_view::npos;
-        })) invalid_condition(term);
-    return {std::string(name), test, target};
+        })) invalid_condition(name);
+    return std::string(name);
+}
+
+std::uint64_t positive_count(std::string_view text) {
+    const auto count = decimal_number(trim(text));
+    if (!count) usage("prev() and stable() require a positive cycle count");
+    return count;
+}
+
+Operand parse_operand(std::string_view text) {
+    text = trim(text);
+    if (!text.starts_with("prev(") || !text.ends_with(')')) return {signal_name(text)};
+    const auto args = text.substr(5, text.size() - 6);
+    const auto comma = args.find(',');
+    return {signal_name(args.substr(0, comma)),
+            comma == args.npos ? 1 : positive_count(args.substr(comma + 1))};
+}
+
+Condition parse_term(std::string_view term) {
+    const auto pos = term.find_first_of("!=");
+    if (pos == term.npos) {
+        const auto open = term.find('(');
+        if (open == term.npos || term.starts_with("prev(")) return {parse_operand(term), Test::Equal, 1};
+        if (!term.ends_with(')')) invalid_condition(term);
+        const auto op = term.substr(0, open);
+        const auto args = term.substr(open + 1, term.size() - open - 2);
+        if (op == "stable") {
+            const auto comma = args.find(',');
+            if (comma == args.npos) invalid_condition(term);
+            return {{signal_name(args.substr(0, comma))}, Test::Stable, positive_count(args.substr(comma + 1))};
+        }
+        const Operand input{signal_name(args)};
+        if (op == "changed") return {input, Test::Changed};
+        if (op == "unknown") return {input, Test::Unknown};
+        if (op == "rose") return {input, Test::Rose};
+        if (op == "fell") return {input, Test::Fell};
+        invalid_condition(term);
+    }
+    if (term.starts_with('!')) return {parse_operand(term.substr(1)), Test::Equal, 0};
+    const auto op = term.substr(pos, 2);
+    if (op != "==" && op != "!=") invalid_condition(term);
+    Condition result{parse_operand(term.substr(0, pos)), op == "==" ? Test::Equal : Test::NotEqual};
+    auto rhs = trim(term.substr(pos + 2));
+    if (rhs.empty()) invalid_condition(term);
+    if (!std::isdigit(static_cast<unsigned char>(rhs.front()))) {
+        result.right = parse_operand(rhs);
+        return result;
+    }
+    int base = 10;
+    if (rhs.starts_with("0x") || rhs.starts_with("0X")) base = 16;
+    if (rhs.starts_with("0b") || rhs.starts_with("0B")) base = 2;
+    if (base != 10) rhs.remove_prefix(2);
+    const auto last = rhs.data() + rhs.size();
+    const auto [end, ec] = std::from_chars(rhs.data(), last, result.target, base);
+    if (ec != std::errc{} || end != last) invalid_condition(term);
+    return result;
 }
 
 void parse_conditions(ClockQuery& query, std::string_view expression) {
@@ -65,29 +101,76 @@ void parse_conditions(ClockQuery& query, std::string_view expression) {
     }
 }
 
-// Each condition walks its selected changes once. Keep the previous sample
-// even when an earlier term is false, so changed() always compares neighbors.
+const Signal& logic_signal(const Waveform& waveform, const Operand& operand) {
+    const auto& signal = waveform.resolve_selector(operand.selector);
+    if (signal.type == "string" || signal.type == "real" || signal.type == "realtime") {
+        usage("find conditions require logic signals: " + signal.path);
+    }
+    return signal;
+}
+
 struct BoundCondition {
     const Condition& condition;
-    const std::vector<Change>& events;
-    std::size_t cursor = 0;
+    SampleCursor left;
+    std::optional<SampleCursor> right;
     const Value* previous = nullptr;
+    std::uint64_t stable_count = 0;
 
-    bool evaluate(std::uint64_t time, bool before, bool continuous) {
-        while (cursor < events.size() &&
-               (before ? events[cursor].time < time : events[cursor].time <= time)) ++cursor;
-        const auto* prior = previous;
-        previous = cursor ? &events[cursor - 1].value : nullptr;
-        if (!previous) return false;
-        if (condition.test == Test::Changed) return continuous && prior && !values_equal(*previous, *prior);
-        if (condition.test == Test::Unknown) return previous->has_unknown;
-        if (previous->has_unknown) return false;
-        const bool equal = previous->int_value == condition.target;
-        return condition.test == Test::Equal ? equal : !equal;
+    BoundCondition(const Waveform& waveform, const Condition& term, const Signal& signal)
+        : condition(term), left(waveform.changes_for_symbol(signal.symbol)) {
+        if ((term.test == Test::Rose || term.test == Test::Fell) && signal.width != 1) {
+            usage("rose() and fell() require a one-bit signal: " + signal.path);
+        }
+        if (term.right) {
+            const auto& other = logic_signal(waveform, *term.right);
+            if (signal.width != other.width) usage("signal width mismatch: " + signal.path + " and " + other.path);
+            right.emplace(waveform.changes_for_symbol(other.symbol));
+        }
+    }
+
+    bool evaluate(const std::deque<ClockEdge>& history, bool before) {
+        const auto& term = condition;
+        if (term.left.delay >= history.size() || (term.right && term.right->delay >= history.size())) return false;
+        const auto* current = left.sample(history[term.left.delay].time, before);
+        const auto* prior = history.size() > 1 ? previous : nullptr;
+        previous = current;
+        if (!current) return false;
+        switch (term.test) {
+        case Test::Changed:
+            return prior && !values_equal(*current, *prior);
+        case Test::Unknown:
+            return current->has_unknown;
+        case Test::Rose:
+            return prior && prior->int_value == 0 && current->int_value == 1;
+        case Test::Fell:
+            return prior && prior->int_value == 1 && current->int_value == 0;
+        case Test::Stable:
+            if (current->has_unknown) stable_count = 0;
+            else if (prior && values_equal(*current, *prior)) ++stable_count;
+            else stable_count = 1;
+            return stable_count >= term.target;
+        case Test::Equal:
+        case Test::NotEqual:
+            if (current->has_unknown) return false;
+            bool equal = current->int_value == term.target;
+            if (right) {
+                const auto* other = right->sample(history[term.right->delay].time, before);
+                if (!other || other->has_unknown) return false;
+                equal = values_equal(*current, *other);
+            }
+            return term.test == Test::Equal ? equal : !equal;
+        }
+        return false;
     }
 };
 
 } // namespace
+
+const Value* SampleCursor::sample(std::uint64_t time, bool before) {
+    while (index_ < events_->size() &&
+           (before ? (*events_)[index_].time < time : (*events_)[index_].time <= time)) ++index_;
+    return index_ ? &(*events_)[index_ - 1].value : nullptr;
+}
 
 bool parse_phase(std::string_view phase) {
     if (phase == "before") return true;
@@ -109,12 +192,14 @@ ClockQuery parse_clock_query(ClockMode mode, int argc, char** argv) {
     query.mode = mode;
     const bool sample = mode == ClockMode::Sample;
     const bool find = mode == ClockMode::Find;
+    const bool diff = mode == ClockMode::Diff;
     std::string clock;
     std::unordered_set<std::string> options;
-    for (int i = 3; i < argc; ++i) {
+    for (int i = diff ? 4 : 3; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg.empty()) usage("empty clock query argument");
         if (!arg.starts_with("--")) {
+            if (diff && !options.contains("--signals")) usage("list comparison targets after --signals");
             query.selectors.push_back(arg);
             continue;
         }
@@ -123,7 +208,12 @@ ClockQuery parse_clock_query(ClockMode mode, int argc, char** argv) {
             query.compact = true;
             continue;
         }
-        if (find && arg == "--first") continue;
+        if (arg == "--timeline" && (find || mode == ClockMode::Context)) {
+            query.timeline = true;
+            continue;
+        }
+        if ((find || diff) && arg == "--first") continue;
+        if (diff && arg == "--signals") continue;
         if (++i == argc || !*argv[i] || std::string_view(argv[i]).starts_with("--")) usage("missing value for " + arg);
         const std::string value = argv[i];
         if (arg == "--edge") query.edge = value;
@@ -140,7 +230,7 @@ ClockQuery parse_clock_query(ClockMode mode, int argc, char** argv) {
             query.active_high = value == "high";
         } else if (mode == ClockMode::Context && arg == "--cycle") query.cycle = decimal_number(value);
         else if (find && arg == "--where") parse_conditions(query, value);
-        else if (find && arg == "--unknown") query.conditions.push_back({value, Test::Unknown});
+        else if (find && arg == "--unknown") query.conditions.push_back({{value}, Test::Unknown});
         else if (find && arg == "--consecutive") query.consecutive = decimal_number(value);
         else usage("unsupported clock query option: " + arg);
     }
@@ -154,12 +244,20 @@ ClockQuery parse_clock_query(ClockMode mode, int argc, char** argv) {
         usage("context requires --cycle N at or above the cycle base");
     }
     if (find && query.conditions.empty()) usage("find requires --where or --unknown");
+    if (diff) {
+        if (query.selectors.empty()) usage("diff requires --signals followed by one or more targets");
+        query.diff_signals = query.selectors;
+    }
     if (!query.limit || !query.consecutive) usage("counts for --limit and --consecutive must be positive");
     if (!sample) query.selectors.insert(query.selectors.begin(), clock);
-    for (const auto& condition : query.conditions) {
-        if (std::find(query.selectors.begin(), query.selectors.end(), condition.selector) == query.selectors.end()) {
-            query.selectors.push_back(condition.selector);
+    auto select = [&](const std::string& name) {
+        if (std::find(query.selectors.begin(), query.selectors.end(), name) == query.selectors.end()) {
+            query.selectors.push_back(name);
         }
+    };
+    for (const auto& condition : query.conditions) {
+        select(condition.left.selector);
+        if (condition.right) select(condition.right->selector);
     }
     if (query.selectors.size() < 2) usage("select a clock and at least one target signal");
     if (!query.reset.empty()) query.selectors.push_back(query.reset);
@@ -207,14 +305,16 @@ std::optional<ClockEdge> ClockEdges::next() {
 ClockResult find_window(const Waveform& waveform, const ClockQuery& query, ClockEdges& edges) {
     ClockResult result;
     std::vector<BoundCondition> conditions;
+    std::vector<std::uint64_t> delays;
     for (const auto& condition : query.conditions) {
-        const auto& signal = waveform.resolve_selector(condition.selector);
-        if (signal.type == "string" || signal.type == "real" || signal.type == "realtime") {
-            usage("find conditions require logic signals: " + signal.path);
-        }
-        conditions.push_back({condition, waveform.changes_for_symbol(signal.symbol)});
+        conditions.emplace_back(waveform, condition, logic_signal(waveform, condition.left));
+        if (condition.left.delay) delays.push_back(condition.left.delay);
+        if (condition.right && condition.right->delay) delays.push_back(condition.right->delay);
     }
-
+    std::sort(delays.begin(), delays.end(), std::greater<>());
+    delays.erase(std::unique(delays.begin(), delays.end()), delays.end());
+    const auto max_delay = delays.empty() ? 1 : delays.front();
+    std::deque<ClockEdge> history;
     const auto* reset = edges.release ? &waveform.changes_for_symbol(waveform.resolve_selector(query.reset).symbol)
                                       : nullptr;
     std::size_t reset_cursor = 0;
@@ -244,25 +344,79 @@ ClockResult find_window(const Waveform& waveform, const ClockQuery& query, Clock
             enabled = true;
         }
         bool match = query.cycle ? current.cycle == *query.cycle : enabled && current.time >= edges.begin;
+        if (!conditions.empty()) {
+            if (!continuous) history.clear();
+            if (history.size() > max_delay) history.pop_back();
+            history.push_front(current);
+        }
+        // Every term must advance, even when an earlier term failed on this edge.
         for (auto& condition : conditions) {
-            if (!condition.evaluate(current.time, query.before, continuous)) match = false;
+            if (!condition.evaluate(history, query.before)) match = false;
         }
         if (!match || !continuous) streak = 0;
         if (match) {
-            if (streak == 0) start = current;
+            if (streak == 0) {
+                start = current;
+                result.evidence.clear();
+                for (auto delay : delays) result.evidence.push_back(history[delay]);
+                if (!delays.empty()) result.evidence.push_back(current);
+            }
             if (++streak == query.consecutive) {
                 result.match = ClockMatch{start, current};
                 if (!query.radius) break;
                 continue;
             }
         }
-        if (result.rows.size() > query.radius) result.rows.pop_front();
+        if (result.rows.size() > query.radius) {
+            result.previous_edge_time = result.rows.front().time;
+            result.rows.pop_front();
+        }
     }
     if (!result.match) {
         if (query.cycle) usage("cycle outside the trace: " + std::to_string(*query.cycle));
         result.rows.clear();
+        result.evidence.clear();
     }
     return result;
+}
+
+void visit_timeline(const Waveform& waveform, const ClockQuery& query, const ClockEdges& edges,
+                    const ClockResult& result, const ChangeVisitor& visit) {
+    if (result.rows.empty()) return;
+    // Merge one cursor per path. Equal ticks retain per-signal order, with paths in column order.
+    struct Cursor {
+        const Signal* signal;
+        const std::vector<Change>* events;
+        std::size_t index;
+        const Change& current() const { return (*events)[index]; }
+    };
+    auto later = [](const Cursor& a, const Cursor& b) {
+        if (a.current().time != b.current().time) return a.current().time > b.current().time;
+        return a.signal->id > b.signal->id;
+    };
+    std::priority_queue<Cursor, std::vector<Cursor>, decltype(later)> pending(later);
+    for (const auto& signal : waveform.signals()) {
+        if (signal.id == 0) continue;
+        const auto& changes = waveform.changes_for_symbol(signal.symbol);
+        // Include the interval leading into the first displayed sample, even at radius zero.
+        const auto first = result.previous_edge_time
+            ? next_event(changes, *result.previous_edge_time, query.before)
+            : next_event(changes, std::max(edges.begin, edges.release.value_or(0)), true);
+        if (first != changes.end()) {
+            pending.push({&signal, &changes, static_cast<std::size_t>(first - changes.begin())});
+        }
+    }
+    for (const auto& row : result.rows) {
+        while (!pending.empty()) {
+            auto cursor = pending.top();
+            const auto& change = cursor.current();
+            if (query.before ? change.time >= row.time : change.time > row.time) break;
+            pending.pop();
+            const auto* prior = cursor.index ? &(*cursor.events)[cursor.index - 1].value : nullptr;
+            if (!prior || !values_equal(*prior, change.value)) visit(row, *cursor.signal, prior, change);
+            if (++cursor.index < cursor.events->size()) pending.push(cursor);
+        }
+    }
 }
 
 } // namespace smartwave

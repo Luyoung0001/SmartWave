@@ -35,10 +35,25 @@ set(trace "${CMAKE_CURRENT_BINARY_DIR}/sample-${tag}.vcd")
 set(cache "${CMAKE_CURRENT_BINARY_DIR}/cache-${tag}")
 set(ENV{SMARTWAVE_CACHE_DIR} "${cache}")
 set(ENV{SMARTWAVE_CACHE_DEBUG} "1")
+function(check_reuse diagnostic)
+    unset(ENV{SMARTWAVE_CACHE_DIR})
+    query(0 "" ${ARGN})
+    set(direct "${response}")
+    set(ENV{SMARTWAVE_CACHE_DIR} "${cache}")
+    query(0 "" ${ARGN})
+    if(NOT response STREQUAL direct OR NOT log MATCHES "${diagnostic}")
+        message(FATAL_ERROR "${ARGN}: expected ${diagnostic} and ${direct}, got ${log} ${response}")
+    endif()
+    if(diagnostic MATCHES "^hit" AND log MATCHES "stored")
+        message(FATAL_ERROR "Hit rewrote cached data: ${log}")
+    endif()
+endfunction()
 set(source [=[$timescale 1ns $end
 $scope module tb $end
 $var wire 1 ! clk $end
 $var wire 65 " bus $end
+$var wire 1 !! idle $end
+$var wire 8 aa extra $end
 $upscope $end
 $enddefinitions $end
 #0
@@ -55,6 +70,7 @@ b10000000000000000000000000000000000000000000000000000000000000001 "
 b00000000x1z "
 #5
 1!
+b10100101 aa
 ]=])
 file(WRITE "${trace}" "${source}")
 query(0 [=["rows":[[1,null],[3,"0x10000000000000001"],[5,"00000000000000000000000000000000000000000000000000000000000000x1z"]]=]
@@ -67,26 +83,50 @@ if(NOT log MATCHES "hit")
     message(FATAL_ERROR "Expected cross-command reuse: ${log}")
 endif()
 file(GLOB entries "${cache}/*.swc")
-file(APPEND "${entries}" "damage")
+list(LENGTH entries count)
+if(NOT count EQUAL 2)
+    message(FATAL_ERROR "Expected two independent cached signals, got ${entries}")
+endif()
+list(GET entries 0 damaged)
+file(APPEND "${damaged}" "damage")
 query(0 [=["value_text":"0x10000000000000001"]=] "${trace}" context 3 clk bus --compact)
-if(NOT log MATCHES "miss" OR NOT log MATCHES "stored")
+if(NOT log MATCHES "partial miss reused=1 parsed=1" OR NOT log MATCHES "stored")
     message(FATAL_ERROR "Damaged entry was not rebuilt: ${log}")
 endif()
+check_reuse("hit reused=2 parsed=0" "${trace}" context 5 tb.bus clk bus --compact)
 string(REPLACE "00001 \"" "00010 \"" modified "${source}")
 file(WRITE "${trace}" "${modified}")
 query(0 [=["value_text":"0x10000000000000002"]=] "${trace}" context 3 clk bus --compact)
-if(NOT log MATCHES "miss")
+if(NOT log MATCHES "miss reused=0 parsed=2")
     message(FATAL_ERROR "Stale cache hit: ${log}")
 endif()
-query(0 [=["path":"tb.bus"]=] "${trace}" context 3 bus)
-if(NOT log MATCHES "miss")
-    message(FATAL_ERROR "Selectors must distinguish cache entries")
-endif()
-query(0 "${expected}" "${fst}" sample ${signals} --compact)
+check_reuse("hit reused=1 parsed=0" "${trace}" context 3 bus)
+check_reuse("partial miss reused=2 parsed=2" "${trace}" context 5 extra bus idle clk)
+check_reuse("hit reused=2 parsed=0" "${trace}" context 5 idle extra)
+check_reuse("miss" "${trace}" info)
+check_reuse("hit" "${trace}" info)
+check_reuse("hit reused=1 parsed=0" "${trace}" context 3 tb.bus)
+
+set(aliases "${fixtures}/context.vcd")
+check_reuse("miss reused=0 parsed=2" "${aliases}" context 20 clk tb.a.ready)
+check_reuse("hit reused=2 parsed=0" "${aliases}" context 10 a.ready clock_alias clk --around 3)
+check_reuse("hit reused=1 parsed=0" "${aliases}" context 20 clock_alias)
+query(1 SIGNAL_AMBIGUOUS "${aliases}" context 5 ready)
+check_reuse("partial miss reused=1 parsed=1" "${aliases}" context 20 b.ready clock_alias)
+
+check_reuse("miss reused=0 parsed=2" "${fst}" context 30 state clk)
+check_reuse("partial miss reused=2 parsed=3" "${fst}" sample ${signals} --compact)
+check_reuse("hit reused=2 parsed=0" "${fst}" context 30 tb.data tb.valid)
 query(0 "${expected}" "${fst}" sample ${signals} --compact)
 if(NOT log MATCHES "hit")
     message(FATAL_ERROR "Expected FST cache hit")
 endif()
+check_reuse("miss reused=0 parsed=2" "${vcd}" sample clk valid)
+check_reuse("partial miss reused=2 parsed=1" "${vcd}" find --clock clk --where "valid && ready")
+check_reuse("hit reused=3 parsed=0" "${vcd}" find --clock clk --where "valid && ready" --timeline)
+check_reuse("hit reused=3 parsed=0" "${fst}" context --clock clk --cycle 1 data state --timeline)
+check_reuse("partial miss reused=3 parsed=1" diff "${vcd}" "${fst}" --clock clk --signals ready data valid)
+check_reuse("hit reused=4 parsed=0" diff "${vcd}" "${fst}" --clock clk --signals valid data ready)
 
 # A cached default must not silently turn a unitless trace into a 1ps trace.
 string(REPLACE "$timescale 1ns $end" "" unitless "${source}")

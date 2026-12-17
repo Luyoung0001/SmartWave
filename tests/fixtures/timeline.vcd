@@ -1,0 +1,33 @@
+$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var wire 1 " req $end
+$var wire 1 # ack $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0"
+0#
+#5
+1!
+#7
+1"
+#8
+1"
+#9
+0"
+#10
+0!
+#13
+1#
+x"
+z"
+#17
+1!
+0"
+#22
+0!
+#18446744073709551615
+1!
+0#

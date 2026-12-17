@@ -2,8 +2,8 @@
 
 SmartWave is a C++ waveform query engine designed for AI-assisted RTL debug.
 It reads VCD and FST files. Use `context` at a known time or cycle, `sample`
-for a sequence of edges, `find` for the first matching edge or run, and SQL
-for aggregation or interval queries.
+for a sequence of edges, `find` for the first matching edge or run, `diff` for
+the first divergence between runs, and SQL for aggregation or interval queries.
 
 The core idea is simple:
 
@@ -44,9 +44,9 @@ What is **not** done yet:
 
 - WLF, GHW, FSDB input. VCD and FST only.
 - Multi-platform builds — Linux only by design.
-- Glob / regex selectors in native commands. `context`, `sample` and `find` accept unique suffixes.
+- Glob / regex selectors in native commands. `context`, `sample`, `find` and `diff` accept unique suffixes.
 - Vector-aware `edges` (only width-1 or 0/1 ints fire rising/falling).
-- Sub-query expressions (`signal[31:24]`, masks, multi-signal correlation).
+- Bit slicing and masks in native conditions.
 - Streaming for files larger than RAM.
 
 ## Build & test
@@ -176,8 +176,9 @@ optional. The search stops after collecting the requested trailing edges.
 
 - `--where` joins terms with `&&`. Bare `valid` means `valid == 1`, and
   `!ready` means `ready == 0`. Comparisons support `==` and `!=` with
-  unsigned 64-bit decimal, hexadecimal (`0x`) or binary (`0b`) literals.
-  Missing values and X/Z fail both numeric comparisons.
+  unsigned 64-bit decimal, hexadecimal (`0x`) or binary (`0b`) literals,
+  or another logic signal of the same width. Missing values and X/Z fail
+  both comparisons, including `!=`. Use `unknown()` to locate them.
 - `unknown(data)` or `--unknown data` matches any recorded X or Z bit.
   A missing initial value is JSON null and does not qualify.
 - `changed(data)` compares the current and preceding sampled values,
@@ -189,7 +190,97 @@ optional. The search stops after collecting the requested trailing edges.
   invalidate the previous sample, including pulses between clock edges.
 - Additional positional signals appear first, followed by condition signals
   and reset. Names use the same resolution rules as `context`. The search
-  sees sampled values only. Use SQL or `changes` to inspect inter-edge pulses.
+  sees sampled values only. Add `--timeline` to inspect inter-edge pulses in
+  the result window.
+
+## Check a condition across cycles
+
+```bash
+./build/smartwave tests/fixtures/backpressure.vcd find --clock clk --phase before --where 'prev(valid) && !prev(ready) && changed(data)' --compact
+./build/smartwave tests/fixtures/backpressure.vcd find --clock clk --where 'data != expected'
+./build/smartwave tests/fixtures/backpressure.vcd find --clock clk --where 'prev(data, 2) == expected && stable(ready, 3)'
+```
+
+At tick 5 the transfer succeeds. At tick 15 a new payload arrives and
+`ready` drops. Checking only the current stall would match that legal change.
+The first query checks the **previous** stall. It finds tick 35, when the
+payload changes from `0x2` to `0x3` after a stalled sample at tick 25.
+
+- `prev(signal)` reads the preceding selected edge. `prev(signal, N)` reads
+  N edges back, where N is positive. Either side of a comparison can use it.
+  As with current samples, `!prev(ready)` requires a known zero.
+- `rose(req)` and `fell(req)` require an observed one-bit 0 to 1 or 1 to 0
+  transition between adjacent samples. X/Z transitions do not qualify.
+- `stable(data, N)` requires N consecutive identical known samples including
+  the current one. Changes between sampled edges do not affect this test.
+- History can precede `--begin`. It never crosses an asserted or unknown reset
+  when `--after-reset` is used. Insufficient history cannot satisfy a term.
+  For `prev()` matches, `evidence` includes all explicitly referenced prior
+  rows and the run's starting row in chronological order, even outside the
+  output window. It uses the same columns as `rows`.
+
+## Trace changes around a failure
+
+Add `--timeline` to `find` or cycle `context`. Select the signals relevant
+to the failure, including any extra paths from the RTL or assertion log.
+
+```bash
+./build/smartwave tests/fixtures/backpressure.vcd find --clock clk --phase before --where 'prev(valid) && !prev(ready) && changed(data)' expected --timeline --compact
+./build/smartwave tests/fixtures/timeline.vcd context --clock clk --cycle 1 req ack --timeline --around-cycles 0
+```
+
+In the first trace the failure is sampled at cycle 3, tick 35. At tick 30,
+`data` changed from `0x2` to `0x3`. At tick 40, `ready` rose and `expected`
+changed. The second trace shows a pulse on `req` at ticks 7–9 even though
+the samples at ticks 5 and 17 both read zero.
+
+- `timeline.anchor_cycle` and `anchor_time` identify the requested edge or
+  the edge confirming a match. A miss returns `timeline: null`. An empty
+  `events` array means the window contained no recorded value changes.
+- Each event groups one raw `time` and its signed `delta_ticks` from the
+  anchor. `sample_cycle` is the first displayed edge whose sampling cutoff
+  includes the update. `delta_cycles` counts selected edges from the anchor.
+  A pulse can end before that sample. In the first example tick 30 has
+  offsets of −5 ticks and 0 cycles.
+- Each sample covers changes since the preceding selected edge, including
+  the interval leading into the first row even with `--around-cycles 0`.
+  `--phase after` includes the current tick and excludes the previous edge
+  tick. `before` includes the previous tick boundary and excludes the current
+  one. The first interval starts no earlier than `--begin` or reset release.
+  The timeline stops at the last displayed sample.
+- `changes` lists each path with `from` and `to`. A null `from` marks the first
+  recorded value. Repeated identical writes are skipped. Updates to the same
+  path at one tick retain their recorded order. Paths at that tick follow
+  column order, which carries no simulator scheduling or causal information.
+
+## Compare two runs
+
+```bash
+./build/smartwave diff tests/fixtures/reference.vcd tests/fixtures/backpressure.vcd --clock clk --after-reset rst_n --signals valid ready data --first --compact
+```
+
+This returns cycle 3 with differing signals `ready` and `data`. The left
+sample is at tick 95 (1ps per tick) and the right at tick 35 (1ns per tick).
+Each trace uses its own first matching edge or first reset release. Alignment
+is by edge number, so different periods and timestamps alone do not count as
+differences. Check that both runs count cycles from the same logical event.
+
+- VCD and FST may be mixed. Select a one-bit clock and matching-width logic
+  signals. Each selector resolves independently. Check both paths in
+  `signals`. Only explicitly requested targets are compared.
+- Use `--edge`, `--phase`, `--cycle-base`, `--after-reset`, `--reset-active`
+  and `--around-cycles` as in cycle context. Only the first difference is
+  reported. `--first` is optional. Each row has a cycle and two samples
+  with raw times and values in signal order. A null side means no edge.
+  A null value means no update yet. X and Z bits compare literally.
+- `status` is `different` for a value difference, a one-sided missing
+  value or an extra edge (`left_ended` or `right_ended`). All differing
+  selectors at the first mismatch are listed. `compared_cycles` counts
+  paired edges through the first mismatch, excluding trailing context.
+- With no difference, `status` is `equal`, `no_edges` if neither clock
+  produced a sample, or `incomplete` if both sides lacked a value at a
+  sampled edge. Identical X/Z values show matching recorded bits only.
+  All four outcomes exit 0. Invalid queries and file errors exit 1.
 
 ## Reuse a parsed trace across processes
 
@@ -198,19 +289,28 @@ SmartWave creates the final directory with mode 0700 if its parent exists.
 
 ```bash
 export SMARTWAVE_CACHE_DIR="$(mktemp -d)"
+export SMARTWAVE_CACHE_DEBUG=1
 ./build/smartwave tests/fixtures/basic.vcd sample clk valid ready state
-./build/smartwave tests/fixtures/basic.vcd context 20 clk valid ready state
+./build/smartwave tests/fixtures/basic.vcd context 20 tb.state valid
+./build/smartwave tests/fixtures/basic.vcd context 20 valid state data
 ```
 
-These two commands share a cache entry because the file path and selector
-list, including order and spelling, match. Changing time, edge or output
-format reuses the entry. SQL and commands that load the full trace share
-a separate entry. Set `SMARTWAVE_CACHE_DEBUG=1` to see hits and misses on
-stderr. Unset `SMARTWAVE_CACHE_DIR` to disable caching.
+The second query reuses two signals in the requested order. The third
+reports `partial miss reused=2 parsed=1` on stderr and stores only `data`.
+The counts refer to distinct VCD symbols or FST handles. Debug messages
+stay out of JSON output. Unset `SMARTWAVE_CACHE_DIR` to disable caching.
+
+`context`, `sample`, `find` and both inputs to `diff` share cached events
+per source file and signal. Each query checks selectors against the full
+signal catalog, so a unique suffix and a full path can share data while
+ambiguous names still fail. A full hit skips the event stream. On a partial
+hit, SmartWave scans the VCD data once or requests only the missing FST
+handles. SQL and commands that load the full trace share a separate entry.
 
 The first query pays the write cost. Cache files contain waveform data and
 may be much larger than a compressed FST. Entries over 256 MiB are skipped.
-There is no automatic eviction across files or selector lists. Remove the
+The limit applies per signal for focused queries and per file for full
+queries. There is no automatic eviction. Remove the
 private cache directory when finished. SmartWave checks source identity,
 size, modification and change times, format version and a checksum before
 reuse. Stale or damaged entries are rebuilt. If caching is unavailable the

@@ -4,6 +4,7 @@
 #include "smartwave/core/Value.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -27,11 +28,14 @@ struct Interval {
 
 class Waveform {
 public:
+    // Called once per selected symbol. Return true if its events and bounds were restored.
+    using RestoreSignal = std::function<bool(Waveform&, const Signal&)>;
     void set_timescale(std::string text);
     void add_signal(Signal signal);
     const Signal& resolve_selector(const std::string& selector) const;
     // Build a fresh catalog before reading events, in selector order.
     Waveform selected_catalog(const std::vector<std::string>& selectors) const;
+    std::vector<std::uint32_t> pending_signals(const RestoreSignal& restore);
     void note_time(std::uint64_t time);
     void add_change(std::uint64_t time, std::string_view symbol, std::string_view value_text);
     // Same semantics as add_change but skips the symbol → id lookup. Used by

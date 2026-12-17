@@ -7,11 +7,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <charconv>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace smartwave {
@@ -82,7 +85,8 @@ public:
         const std::uintptr_t target = reinterpret_cast<std::uintptr_t>(keep_after);
         const std::uintptr_t aligned_end = target & ~(page_size_ - 1);
         const char* new_end = reinterpret_cast<const char*>(aligned_end);
-        if (new_end <= released_end_) {
+        // Batch page releases to avoid a system call for every 4 KiB of data.
+        if (new_end - released_end_ < 1024 * 1024) {
             return;
         }
         const std::size_t len = static_cast<std::size_t>(new_end - released_end_);
@@ -116,6 +120,17 @@ public:
             return {};
         }
         const char* token_begin = cursor_;
+        if (*cursor_ == 'b' || *cursor_ == 'B') {
+            ++cursor_;
+            // Skip eight ASCII binary digits at a time, including on unaligned input.
+            // Only the low bit differs between '0' and '1'. Fall back for X/Z and whitespace.
+            while (end_ - cursor_ >= 8) {
+                std::uint64_t word;
+                std::memcpy(&word, cursor_, sizeof(word));
+                if ((word & 0xfefefefefefefefeULL) != 0x3030303030303030ULL) break;
+                cursor_ += sizeof(word);
+            }
+        }
         while (cursor_ < end_ && !is_ws(*cursor_)) {
             ++cursor_;
         }
@@ -191,7 +206,8 @@ inline bool is_data_keyword(std::string_view token) {
 
 } // namespace
 
-Waveform VcdParser::parse(const std::filesystem::path& path, const std::vector<std::string>& selectors) const {
+Waveform VcdParser::parse(const std::filesystem::path& path, const std::vector<std::string>& selectors,
+                          const Waveform::RestoreSignal& restore) const {
     MappedFile file(path);
     Tokenizer tok(file.data(), file.end());
 
@@ -202,6 +218,21 @@ Waveform VcdParser::parse(const std::filesystem::path& path, const std::vector<s
     bool in_header = true;
     std::uint64_t current_time = 0;
     bool saw_timestamp = false;
+    constexpr auto ignored = std::numeric_limits<std::uint32_t>::max();
+    std::array<std::uint32_t, 256> short_ids;
+    short_ids.fill(ignored);
+    std::unordered_map<std::string_view, std::uint32_t> long_ids;
+
+    auto record = [&](std::string_view symbol, std::string_view value) {
+        if (selectors.empty()) {
+            waveform.add_change(current_time, symbol, value);
+        } else if (symbol.size() == 1) {
+            const auto id = short_ids[static_cast<unsigned char>(symbol.front())];
+            if (id != ignored) waveform.add_change_by_id(current_time, id, value);
+        } else if (auto it = long_ids.find(symbol); it != long_ids.end()) {
+            waveform.add_change_by_id(current_time, it->second, value);
+        }
+    };
 
     auto finish_header_section = [&]() {
         if (current_keyword == "$timescale") {
@@ -223,9 +254,6 @@ Waveform VcdParser::parse(const std::filesystem::path& path, const std::vector<s
             waveform.add_signal(std::move(signal));
         } else if (current_keyword == "$enddefinitions") {
             in_header = false;
-            if (!selectors.empty()) {
-                waveform = waveform.selected_catalog(selectors);
-            }
         }
         current_keyword.clear();
         body.clear();
@@ -254,6 +282,16 @@ Waveform VcdParser::parse(const std::filesystem::path& path, const std::vector<s
             }
             if (sv_equal(token, "$end")) {
                 finish_header_section();
+                if (!in_header && !selectors.empty()) {
+                    waveform = waveform.selected_catalog(selectors);
+                    const auto pending = waveform.pending_signals(restore);
+                    if (pending.empty()) return waveform;
+                    for (const auto id : pending) {
+                        const auto& symbol = waveform.signals()[id].symbol;
+                        if (symbol.size() == 1) short_ids[static_cast<unsigned char>(symbol.front())] = id;
+                        else long_ids.emplace(symbol, id);
+                    }
+                }
             } else {
                 body.push_back(token);
             }
@@ -294,30 +332,17 @@ Waveform VcdParser::parse(const std::filesystem::path& path, const std::vector<s
         if (first == '0' || first == '1' || first == 'x' || first == 'X' ||
             first == 'z' || first == 'Z') {
             // Scalar change: <value><symbol>
-            std::string_view symbol = token.substr(1);
-            char buf[1] = {first};
-            waveform.add_change(current_time, symbol, std::string_view(buf, 1));
+            record(token.substr(1), token.substr(0, 1));
             continue;
         }
-        if (first == 'b' || first == 'B') {
+        if (first == 'b' || first == 'B' || first == 'r' || first == 'R' || first == 's' || first == 'S') {
+            // Binary, real and string values all have the form <prefix><text> <symbol>.
             std::string_view value_text = token.substr(1);
             std::string_view symbol = tok.next();
             if (symbol.empty()) {
                 break;
             }
-            waveform.add_change(current_time, symbol, value_text);
-            continue;
-        }
-        if (first == 'r' || first == 'R' || first == 's' || first == 'S') {
-            // Real ('r') and string ('s') values: <prefix><text> <symbol>.
-            // Store the literal text in Value.text so SQL queries see it via
-            // value_text; value_int is left null (these aren't bit-vector ints).
-            std::string_view value_text = token.substr(1);
-            std::string_view symbol = tok.next();
-            if (symbol.empty()) {
-                break;
-            }
-            waveform.add_change(current_time, symbol, value_text);
+            record(symbol, value_text);
             continue;
         }
         // Unknown leading character — fall through silently to mirror the previous parser.

@@ -70,3 +70,52 @@ check(1 USAGE_ERROR real_string.vcd find --clock clk --where "changed(analog_v)"
 foreach(expr "valid &&" "valid || ready" "changed()" "!(valid)" "state == 18446744073709551616" "state == 0b2")
     check(1 USAGE_ERROR basic.vcd find --clock clk --where "${expr}")
 endforeach()
+
+set(sync find --clock clk --phase before --compact)
+check(0 [=["match":{"cycle":1,"time":15,]=] backpressure.vcd ${sync} --where "valid && !ready && changed(data)")
+check(0 [=["match":{"cycle":3,"time":35,]=] backpressure.vcd ${sync} --where "prev(valid) && !prev(ready) && changed(data)")
+check(0 [=["evidence":[[2,25,"1","0","0x2"],[3,35,"1","0","0x3"]]]=] backpressure.vcd ${sync}
+    --begin 35 --around-cycles 0 --where "prev(valid) && !prev(ready) && changed(data)")
+check(0 [=["evidence":[[1,15,"0x2"],[2,25,"0x2"],[3,35,"0x3"]]]=] backpressure.vcd ${sync}
+    --where "prev(data, 2) == 2 && data != prev(data)")
+check(0 [=["match":{"cycle":3,"time":35,]=] backpressure.vcd ${sync} --where "expected != data")
+check(0 [=["match":{"cycle":3,"time":35,]=] backpressure.vcd ${sync} --where "prev(data,2) == expected")
+check(0 [=["match":{"cycle":4,"time":45,]=] backpressure.vcd ${sync} --where "rose(ready)")
+check(0 [=["match":{"cycle":1,"time":15,]=] backpressure.vcd ${sync} --where "fell(ready)")
+check(0 [=["match":{"cycle":2,"time":25,]=] backpressure.vcd ${sync} --where "stable(data, 2)")
+check(0 [=["match":null]=] backpressure.vcd ${sync} --begin 55 --where "stable(data, 2)")
+check(0 [=["match":null]=] backpressure.vcd ${sync} --begin 55 --where "data != expected")
+check(0 [=["match":null]=] backpressure.vcd ${sync} --begin 55 --where "rose(ready)")
+check(0 [=["match":null]=] backpressure.vcd ${sync} --where "prev(data,18446744073709551615) != data")
+check(0 [=["match":null]=] clock.vcd ${find} --begin 65 --end 65 --where "prev(valid)")
+check(0 [=["match":null]=] clock.vcd ${find} --begin 65 --end 65 --where "stable(valid, 2)")
+check(0 [=["match":{"cycle":1,"time":20,]=] fst/basic.fst ${sync} --where "rose(valid) && ready == valid")
+foreach(expr "prev()" "prev(valid, 0)" "prev(data, -1)" "prev(valid, 1, 2)" "stable(data)" "stable(data,0)" "rose(data)" "valid != data" "expected == " "data = 0")
+    check(1 USAGE_ERROR backpressure.vcd ${sync} --where "${expr}")
+endforeach()
+
+# A pulse between equal samples, a redundant assignment and multiple updates at one tick.
+set(window context --clock clk --cycle 1 --around-cycles 0 --timeline req ack)
+check(0 [=["rows":[[1,17,"0","1"]]]=] timeline.vcd ${window})
+check(0 [=["events":[{"time":7,"delta_ticks":-10,"sample_cycle":1,"delta_cycles":0,"changes":[{"path":"tb.req","from":"0","to":"1"}]},{"time":9,"delta_ticks":-8,"sample_cycle":1,"delta_cycles":0,"changes":[{"path":"tb.req","from":"1","to":"0"}]},{"time":13,"delta_ticks":-4,"sample_cycle":1,"delta_cycles":0,"changes":[{"path":"tb.req","from":"0","to":"x"},{"path":"tb.req","from":"x","to":"z"},{"path":"tb.ack","from":"0","to":"1"}]},{"time":17,"delta_ticks":0,"sample_cycle":1,"delta_cycles":0,"changes":[{"path":"tb.req","from":"z","to":"0"}]}]]=]
+    timeline.vcd ${window})
+check(0 [=[{"path":"tb.ack","from":"0","to":"1"}]}]}}]=] timeline.vcd ${window} --phase before)
+check(0 [=["time":17,"delta_ticks":-18446744073709551598,"sample_cycle":2,"delta_cycles":0]=]
+    timeline.vcd context --clock clk --cycle 2 --phase before --around-cycles 0 --timeline req)
+check(0 [=["time":18446744073709551615,"delta_ticks":18446744073709551598,"sample_cycle":3,"delta_cycles":1]=]
+    timeline.vcd context --clock clk --cycle 2 --cycle-base 1 --timeline ack)
+check(0 [=["events":[{"time":13,]=] timeline.vcd find --clock clk --where "ack" --begin 13ns --end 17ns --timeline req)
+check(0 [=["timeline":null]=] timeline.vcd find --clock clk --where "req" --timeline)
+check(0 [=["timeline":{"anchor_cycle":1,"anchor_time":20,"events":[]}]=] backpressure.vcd
+    context --clock clk --cycle 1 --after-reset rst_n --edge falling --timeline valid --around-cycles 0)
+check(0 [=["anchor_cycle":7,"anchor_time":85,"events":[{"time":85,"delta_ticks":0,"sample_cycle":7,"delta_cycles":0,"changes":[{"path":"tb.data","from":"0x5","to":"0000x0z1"}]}]=]
+    clock.vcd ${find} --where "valid && !ready" --consecutive 3 --around-cycles 1 data --compact --timeline)
+check(0 [=["events":[{"time":15,"delta_ticks":-10,"sample_cycle":0,"delta_cycles":-1,"changes":[{"path":"tb.data","from":null,"to":"0x1"},{"path":"tb.rst_n","from":"0","to":"1"}]}]=]
+    clock.vcd context --clock clk --cycle 1 --after-reset rst_n --timeline data --compact)
+check(0 [=["time":30,"delta_ticks":-5,"sample_cycle":3,"delta_cycles":0,"changes":[{"path":"tb.data","from":"0x2","to":"0x3"}]]=]
+    backpressure.vcd ${sync} --where "prev(valid) && !prev(ready) && changed(data)" --timeline expected)
+set(mixed context --clock clk --cycle 1 --timeline valid ready data state)
+check(0 [=["path":"tb.data","from":"00000000","to":"00010001"]=] basic.vcd ${mixed})
+check(0 "${response}" fst/basic.fst ${mixed})
+check(1 USAGE_ERROR basic.vcd ${mixed} --timeline)
+check(1 USAGE_ERROR basic.vcd sample clk state --timeline)
