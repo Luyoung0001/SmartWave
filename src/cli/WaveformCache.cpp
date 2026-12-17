@@ -17,7 +17,7 @@ namespace smartwave {
 namespace {
 
 // Local, native-endian format. Bump the version if either parsing or storage changes.
-constexpr std::string_view version = "smartwave-1";
+constexpr std::string_view version = "smartwave-2";
 constexpr std::size_t max_entry_size = 256ULL * 1024 * 1024;
 constexpr std::size_t event_header = sizeof(std::uint64_t) + sizeof(std::uint8_t) + sizeof(std::uint32_t);
 
@@ -155,7 +155,8 @@ std::optional<Waveform> WaveformCache::load() const {
             checksum(bytes.substr(4)) != expected) throw InvalidEntry{};
 
         Waveform waveform;
-        waveform.set_timescale(input.text());
+        auto scale = input.text();
+        if (!scale.empty()) waveform.set_timescale(std::move(scale));
         waveform.note_time(input.number<std::uint64_t>());
         waveform.note_time(input.number<std::uint64_t>());
         const auto count = input.number<std::uint32_t>();
@@ -218,7 +219,7 @@ void WaveformCache::save(const Waveform& waveform) const {
         output.number<std::uint32_t>(0);
         output.text(identity_);
         output.text(stamp_);
-        output.text(waveform.timescale());
+        output.text(waveform.has_timescale() ? waveform.timescale() : "");
         output.number(waveform.start_time());
         output.number(waveform.end_time());
         output.number<std::uint32_t>(waveform.signals().size());

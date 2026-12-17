@@ -1,6 +1,6 @@
 ---
 name: smartwave
-description: Debug VCD or FST waveforms with SmartWave. Inspect a failure tick with context, sample several signals on clock edges, or locate handshakes and state transitions with SQL.
+description: Debug VCD or FST waveforms with SmartWave. Inspect a failure time or cycle, sample signals on clock edges, and find the first stall, change or X/Z.
 ---
 
 # SmartWave for VCD/FST debug
@@ -16,7 +16,7 @@ Use SmartWave to interpret sparse VCD changes and binary FST data.
 
 ## Choose the first query
 
-If a log or assertion gives a raw tick and names, go straight to `context`.
+If a log or assertion gives a time and names, go straight to `context`.
 Use `./build/smartwave` from the source checkout if the CLI is not on PATH.
 
 ```bash
@@ -44,16 +44,41 @@ edge is rising. Use `--edge falling` or `--edge any` when appropriate. Bounds
 are inclusive. Null means no update yet. The final recorded value at each
 tick may differ from the value seen by a pre-edge assertion.
 
-Prefer `--compact` on `context` and `sample` for wide buses. Known values of
+Prefer `--compact` on `context`, `sample` and `find` for wide buses. Known values of
 8 bits or more become 0x-prefixed hex. Preserve X/Z bit strings as returned.
 When `SMARTWAVE_CACHE_DIR` is configured, keep the same selector spelling
 and order across follow-ups to reuse the parsed data. The cache persists
 waveform data on disk and is disabled by default.
 
-If physical time needs conversion, get the timescale from `smartwave trace.vcd info`
-once. Use decimal raw ticks for `context`. Map cycle numbers to clock edges
-using the testbench's cycle origin. For an unknown failure time, use SQL to
-locate it first.
+Use physical times such as `20ns` or `0.25us` directly in native commands.
+They must land on exact ticks. JSON output and SQL use raw ticks. Use
+`--phase before` to exclude all changes at the selected tick when checking
+pre-edge inputs. The default `--phase after` includes the final update.
+
+For a known cycle or a synchronous failure hypothesis, use one command.
+
+```bash
+smartwave trace.fst context --clock clk --cycle 1250 --around-cycles 5 valid ready data --phase before
+smartwave trace.fst find --clock clk --where 'valid && !ready' --consecutive 10 --first data
+smartwave trace.fst find --clock clk --after-reset rst_n --unknown data
+smartwave trace.fst find --clock clk --where 'valid && !ready && changed(data)'
+```
+
+- Verify the clock, edge, phase and cycle origin against the testbench.
+  The first rising edge is cycle 0 by default. Use `--cycle-base 1` for
+  one-based numbering. `--after-reset rst_n` anchors to the first recorded
+  low-to-high release. For active-high use `--after-reset rst --reset-active high`.
+  A coincident clock edge counts only in the after phase. Later resets
+  interrupt runs and changes while cycle numbers continue.
+- Cycle context and find rows are `[cycle,tick,values...]` in `signals` order.
+  The default window includes two edges on each side. For a run, report both
+  `match.time` (start) and `match.confirmed_time` (center of the window).
+  `match:null` means no sampled match within the bounds. Check inter-edge
+  activity separately with `changes` or SQL.
+- Join terms using `&&`. Use `state == 0x3`, `!ready` (zero), `valid` (one),
+  `unknown(data)` (X/Z) or `changed(data)` (different from the previous
+  sample). Check whether the previous edge was already stalled before
+  reporting a protocol violation. Missing samples do not count as X/Z.
 
 When the schema is needed, run `smartwave --schema` once and reuse its output
 for later queries in the same context. Do not repeat it after an ordinary query
@@ -133,9 +158,8 @@ what the waveform still needs to confirm.
    ```
 
 3. Query the smallest useful time window around the suspected failure. For
-   synchronous logic, use `sample_on()` to compare related signals at clock
-   edges. For level conditions such as valid/ready or error flags, use
-   `search_intervals()`.
+   synchronous logic, use `find` or `sample` to check clock edges. Use SQL
+   `search_intervals()` for time spent at specific levels between edges.
 4. Return only the columns needed to check the hypothesis, and add SQL `LIMIT`
    when listing events. If `truncated` is true, narrow the time range or
    aggregate before asking for more rows.
@@ -145,7 +169,7 @@ what the waveform still needs to confirm.
 
 Avoid dumping `snapshot()` or raw changes for the full trace as a first query.
 Without a cache hit, each CLI invocation parses the waveform again, so combine
-related evidence in one focused SQL statement when the relevant paths and time
+related evidence in one focused query when the relevant paths and time
 range are already known.
 
 ## Canonical query patterns

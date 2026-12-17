@@ -1,0 +1,64 @@
+$timescale 10 ps $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var wire 1 " rst_n $end
+$var wire 1 # valid $end
+$var wire 1 $ ready $end
+$var wire 8 % data $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0"
+1#
+0$
+#5
+1!
+#10
+0!
+#15
+1!
+1"
+b00000001 %
+#20
+0!
+#25
+1!
+b00000010 %
+b00000011 %
+#30
+0!
+#35
+1!
+x$
+#40
+0!
+0$
+#45
+1!
+#50
+0!
+0"
+#55
+1!
+b00000100 %
+#60
+0!
+1"
+b00000101 %
+#65
+1!
+#70
+0!
+#75
+1!
+#80
+0!
+#85
+1!
+b0000x0z1 %
+#90
+0!
+#95
+1!
+1$

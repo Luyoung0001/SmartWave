@@ -1,8 +1,9 @@
 # SmartWave
 
 SmartWave is a C++ waveform query engine designed for AI-assisted RTL debug.
-It reads VCD and FST files. Use `context` to inspect a known failure tick,
-`sample` to compare signals across clock edges, or SQL to find and aggregate events.
+It reads VCD and FST files. Use `context` at a known time or cycle, `sample`
+for a sequence of edges, `find` for the first matching edge or run, and SQL
+for aggregation or interval queries.
 
 The core idea is simple:
 
@@ -43,7 +44,7 @@ What is **not** done yet:
 
 - WLF, GHW, FSDB input. VCD and FST only.
 - Multi-platform builds — Linux only by design.
-- Glob / regex selectors in native commands. `context` and `sample` accept unique suffixes.
+- Glob / regex selectors in native commands. `context`, `sample` and `find` accept unique suffixes.
 - Vector-aware `edges` (only width-1 or 0/1 ints fire rising/falling).
 - Sub-query expressions (`signal[31:24]`, masks, multi-signal correlation).
 - Streaming for files larger than RAM.
@@ -87,8 +88,13 @@ At tick 20 (20 ns) the clock rises, both handshake signals are high, and
 event is `0101` at tick 25. The trace shows the final recorded value at that
 tick. It cannot establish simulator scheduling order between signals.
 
-- Pass a decimal raw tick. Convert physical time using the trace timescale.
-  A cycle number needs a clock and a cycle origin.
+- Pass a decimal raw tick or a physical time such as `20ns`, `0.020us` or
+  `20000ps`. Native time arguments accept `s`, `ms`, `us`, `ns`, `ps`, `fs`,
+  `as` and `zs`. Physical times require a declared timescale and must convert
+  exactly to an unsigned 64-bit tick. JSON times and SQL inputs use raw ticks.
+- On `context`, `sample` and `find`, `--phase before` reads the last update
+  strictly earlier than the tick. At tick 20 above this gives `0101`.
+  The default `--phase after` includes all updates at that tick.
 - Each selector matches a full case-sensitive path first, then a unique
   dot-separated suffix such as `u_inner.counter`. Repeated paths appear once.
   `SIGNAL_AMBIGUOUS` lists up to five candidates in the hint. Resolve the
@@ -121,13 +127,69 @@ before the edge, including updates at that same tick.
 
 - `--edge` accepts `rising` (default), `falling` and `any`, using the SQL
   `edges()` rules. The first clock assignment establishes the initial level.
-- `--begin T` and `--end T` are inclusive raw decimal ticks. `--limit N`
+- `--begin T` and `--end T` are inclusive times. `--limit N`
   defaults to 32 rows and must be positive. `truncated` means another
   qualifying edge exists. Sampling stops at that point.
-- `--compact` works with both `sample` and `context`, including neighboring
+- `--compact` works with `sample`, `context` and `find`, including neighboring
   events. It renders fully known buses of 8 or more bits as lowercase hex
   without leading zeros, prefixed with `0x`. Use the signal width for padding.
   Values containing X/Z keep their full bit strings.
+
+## Inspect a cycle from a failure log
+
+```bash
+./build/smartwave tests/fixtures/basic.vcd context --clock clk --cycle 1 valid ready state --phase before --around-cycles 1
+```
+
+The rows are `[[0,5,"0","0","0000"],[1,20,"1","1","0101"]]`. Each row starts
+with `[cycle, tick]` followed by the values in `signals` order. The top-level
+`cycle` and `time` identify the requested edge. The clock can be irregular.
+
+Cycle context and `find` share these options.
+
+- `--edge rising|falling|any` picks the transitions to count. The first
+  matching transition is cycle 0. Use `--cycle-base 1` for one-based logs.
+- `--after-reset rst_n` starts at the first recorded 0 to 1 release.
+  For an active-high reset use `--after-reset rst --reset-active high`.
+  A missing release is an error. An edge at the release tick counts with
+  `--phase after` and is excluded with `--phase before`. The result includes
+  `release_time` and the reset signal. Later resets keep the same cycle
+  numbering. Check that this matches the testbench counter.
+- `--around-cycles N` includes up to N edges on each side (default 2).
+  Use zero for just the selected edge. `--compact` preserves X/Z bits.
+
+## Find the first matching edge or run
+
+```bash
+./build/smartwave tests/fixtures/clock.vcd find --clock clk --after-reset rst_n --where 'valid && !ready' --consecutive 3 --first data --compact
+./build/smartwave tests/fixtures/clock.vcd find --clock clk --after-reset rst_n --unknown data
+./build/smartwave tests/fixtures/clock.vcd find --clock clk --after-reset rst_n --where 'valid && !ready && changed(data)'
+```
+
+The first command finds a stall starting at cycle 5 (tick 65). Cycle 7
+(tick 85) confirms the third consecutive sample. The response includes
+`"match":{"cycle":5,"time":65,"confirmed_cycle":7,"confirmed_time":85}`
+and a window centered on the confirmation. A long run still returns at
+most `2*N+1` rows for radius N. A miss returns `"match":null` and empty
+rows with exit status 0. Only the first match is returned. `--first` is
+optional. The search stops after collecting the requested trailing edges.
+
+- `--where` joins terms with `&&`. Bare `valid` means `valid == 1`, and
+  `!ready` means `ready == 0`. Comparisons support `==` and `!=` with
+  unsigned 64-bit decimal, hexadecimal (`0x`) or binary (`0b`) literals.
+  Missing values and X/Z fail both numeric comparisons.
+- `unknown(data)` or `--unknown data` matches any recorded X or Z bit.
+  A missing initial value is JSON null and does not qualify.
+- `changed(data)` compares the current and preceding sampled values,
+  including X/Z transitions. Both must exist. Check the preceding handshake
+  before interpreting a change on the first stalled edge as a violation.
+- `--begin` and `--end` bound the run and its window inclusively. Cycle
+  numbering stays fixed. `changed()` can use the edge just before the range.
+  With reset alignment, reset or unknown reset levels break runs and
+  invalidate the previous sample, including pulses between clock edges.
+- Additional positional signals appear first, followed by condition signals
+  and reset. Names use the same resolution rules as `context`. The search
+  sees sampled values only. Use SQL or `changes` to inspect inter-edge pulses.
 
 ## Reuse a parsed trace across processes
 

@@ -224,6 +224,7 @@ bool edge_matches(const std::string& edge_type, const Value& previous, const Val
 }
 
 void Waveform::set_timescale(std::string text) {
+    has_timescale_ = true;
     timescale_ = std::move(text);
 }
 
@@ -236,47 +237,52 @@ void Waveform::add_signal(Signal signal) {
     changes_by_signal_.emplace_back();
 }
 
+const Signal& Waveform::resolve_selector(const std::string& selector) const {
+    const bool exact = find_signal(selector) != nullptr;
+    const auto suffix = "." + selector;
+    const Signal* match = nullptr;
+    std::size_t count = 0;
+    std::string candidates;
+    for (const auto& signal : signals_) {
+        if (exact ? signal.path != selector : !signal.path.ends_with(suffix)) {
+            continue;
+        }
+        match = &signal;
+        if (++count <= 5) {
+            if (count > 1) candidates += ", ";
+            candidates += signal.path;
+        }
+    }
+    if (!match) {
+        const auto leaf = selector.substr(selector.rfind('.') + 1);
+        std::string suggestions;
+        std::size_t suggested = 0;
+        for (const auto& signal : signals_) {
+            if (leaf.empty() || signal.name.find(leaf) == std::string::npos) continue;
+            if (!suggestions.empty()) suggestions += ", ";
+            suggestions += signal.path;
+            if (++suggested == 5) break;
+        }
+        throw SmartWaveError(ErrorCode::SignalNotFound, "signal not found: " + selector,
+            suggestions.empty() ? "Check spelling and case, or query the signals table with LIKE and LIMIT."
+                                : "Check these possible paths: " + suggestions);
+    }
+    if (count > 1) {
+        throw SmartWaveError(ErrorCode::SignalAmbiguous,
+            selector + " matches " + std::to_string(count) + " signals",
+            (exact ? "Duplicate paths in the trace: " : "Use a full path: ") +
+            candidates + (count > 5 ? ", ..." : ""));
+    }
+    return *match;
+}
+
 Waveform Waveform::selected_catalog(const std::vector<std::string>& selectors) const {
     Waveform selected;
-    selected.set_timescale(timescale_);
+    if (has_timescale_) selected.set_timescale(timescale_);
     for (const auto& selector : selectors) {
-        const bool exact = find_signal(selector) != nullptr;
-        const auto suffix = "." + selector;
-        const Signal* match = nullptr;
-        std::size_t count = 0;
-        std::string candidates;
-        for (const auto& signal : signals_) {
-            if (exact ? signal.path != selector : !signal.path.ends_with(suffix)) {
-                continue;
-            }
-            match = &signal;
-            if (++count <= 5) {
-                if (count > 1) candidates += ", ";
-                candidates += signal.path;
-            }
-        }
-        if (!match) {
-            const auto leaf = selector.substr(selector.rfind('.') + 1);
-            std::string suggestions;
-            std::size_t suggested = 0;
-            for (const auto& signal : signals_) {
-                if (leaf.empty() || signal.name.find(leaf) == std::string::npos) continue;
-                if (!suggestions.empty()) suggestions += ", ";
-                suggestions += signal.path;
-                if (++suggested == 5) break;
-            }
-            throw SmartWaveError(ErrorCode::SignalNotFound, "signal not found: " + selector,
-                suggestions.empty() ? "Check spelling and case, or query the signals table with LIKE and LIMIT."
-                                    : "Check these possible paths: " + suggestions);
-        }
-        if (count > 1) {
-            throw SmartWaveError(ErrorCode::SignalAmbiguous,
-                selector + " matches " + std::to_string(count) + " signals",
-                (exact ? "Duplicate paths in the trace: " : "Use a full path: ") +
-                candidates + (count > 5 ? ", ..." : ""));
-        }
-        if (!selected.find_signal(match->path)) {
-            selected.add_signal(*match);
+        const auto& match = resolve_selector(selector);
+        if (!selected.find_signal(match.path)) {
+            selected.add_signal(match);
         }
     }
     return selected;

@@ -29,6 +29,7 @@ class Waveform {
 public:
     void set_timescale(std::string text);
     void add_signal(Signal signal);
+    const Signal& resolve_selector(const std::string& selector) const;
     // Build a fresh catalog before reading events, in selector order.
     Waveform selected_catalog(const std::vector<std::string>& selectors) const;
     void note_time(std::uint64_t time);
@@ -41,6 +42,7 @@ public:
     void finalize();
 
     const std::string& timescale() const { return timescale_; }
+    bool has_timescale() const { return has_timescale_; }
     std::uint64_t start_time() const { return start_time_; }
     std::uint64_t end_time() const { return end_time_; }
     std::uint64_t duration_ticks() const { return end_time_ >= start_time_ ? end_time_ - start_time_ : 0; }
@@ -68,6 +70,7 @@ private:
     void add_change_value_by_id(std::uint64_t time, std::uint32_t signal_id, Value value);
 
     std::string timescale_ = "1ps";
+    bool has_timescale_ = false;
     std::uint64_t start_time_ = 0;
     std::uint64_t end_time_ = 0;
     bool saw_time_ = false;

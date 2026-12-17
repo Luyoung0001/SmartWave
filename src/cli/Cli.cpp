@@ -1,5 +1,7 @@
 #include "smartwave/cli/Cli.hpp"
+#include "ClockQuery.hpp"
 #include "WaveformCache.hpp"
+#include "QueryTime.hpp"
 
 #include "smartwave/core/Error.hpp"
 #include "smartwave/core/Waveform.hpp"
@@ -8,7 +10,6 @@
 #include "smartwave/vcd/VcdParser.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -28,11 +29,19 @@ void print_usage() {
         << "\n"
         << "Usage:\n"
         << "  smartwave <file.vcd> info\n"
-        << "  smartwave <file.vcd|file.fst> context <tick> <path-or-suffix>... [--around N] [--compact]\n"
-        << "    Decimal ticks. Include N events on either side of the active value (default 1).\n"
-        << "  smartwave <file.vcd|file.fst> sample <clock> <signal>... [--edge rising|falling|any]\n"
-        << "    [--begin T] [--end T] [--limit N] [--compact] (default rising, 32 rows)\n"
-        << "    --compact renders known buses of 8+ bits as hex. Set SMARTWAVE_CACHE_DIR to reuse parsed traces.\n"
+        << "  smartwave <file.vcd|file.fst> context <time> <signal>... [--around N] (default 1 event per side)\n"
+        << "  smartwave <file> context --clock CLK --cycle N <signal>... [--around-cycles N]\n"
+        << "  smartwave <file> sample <clock> <signal>... [--begin T] [--end T] [--limit N] (default 32 rows)\n"
+        << "  smartwave <file> find --clock CLK (--where EXPR | --unknown SIGNAL) [signals...]\n"
+        << "    [--first] [--consecutive N] [--begin T] [--end T] [--around-cycles N]\n"
+        << "    First match only. Join terms with &&, e.g. 'valid && !ready && changed(data)'.\n"
+        << "    Terms also accept unknown(bus), state == 3 and state != 0x2.\n"
+        << "  Cycle context and find: [--cycle-base 0|1] [--after-reset RST [--reset-active low|high]]\n"
+        << "    Default cycle 0, 2 edges per side, active-low reset. Rows: [cycle,tick,values...].\n"
+        << "  Clock queries: [--edge rising|falling|any] (default rising). Sample rows: [tick,values...].\n"
+        << "  context/sample/find: [--phase before|after] (strictly earlier or final at tick, default after)\n"
+        << "    [--compact] for hex buses. Signals accept unique suffixes. Times: decimal ticks or 1.5ns, 2us, etc.\n"
+        << "    Set SMARTWAVE_CACHE_DIR to reuse parsed traces.\n"
         << "  smartwave <file.vcd> list\n"
         << "  smartwave <file.vcd> value-at <signal.path> <time>\n"
         << "  smartwave <file.vcd> snapshot <time>\n"
@@ -57,7 +66,7 @@ std::uint64_t parse_time_arg(const std::string& text) {
     return value;
 }
 
-std::optional<std::uint64_t> optional_time_arg(int argc, char** argv, int index) {
+std::optional<std::uint64_t> optional_time_arg(const Waveform& waveform, int argc, char** argv, int index) {
     if (index >= argc) {
         return std::nullopt;
     }
@@ -65,7 +74,7 @@ std::optional<std::uint64_t> optional_time_arg(int argc, char** argv, int index)
     if (text == "NULL" || text == "null" || text == "-") {
         return std::nullopt;
     }
-    return parse_time_arg(text);
+    return query_time(waveform, text, true);
 }
 
 std::string json_escape(const std::string& text) {
@@ -356,16 +365,6 @@ Waveform parse_waveform(const std::filesystem::path& file, const std::vector<std
     return waveform;
 }
 
-std::uint64_t decimal_number(std::string_view text) {
-    std::uint64_t number = 0;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number);
-    if (error != std::errc{} || end != text.data() + text.size()) {
-        throw SmartWaveError(ErrorCode::UsageError, "invalid number: " + std::string(text),
-            "Use non-negative decimal integers for raw ticks and counts.");
-    }
-    return number;
-}
-
 void print_events(const std::vector<Change>& changes, std::size_t begin, std::size_t end, bool compact) {
     std::cout << "[";
     for (auto i = begin; i < end; ++i) {
@@ -380,8 +379,8 @@ void cmd_context(const std::string& file, int argc, char** argv) {
     if (argc < 5) {
         throw SmartWaveError(ErrorCode::UsageError, "context requires a tick and signals", usage);
     }
-    const auto time = decimal_number(argv[3]);
     bool compact = false;
+    std::optional<bool> before;
     std::vector<std::string> selectors;
     std::optional<std::uint64_t> around;
     for (int i = 4; i < argc; ++i) {
@@ -391,6 +390,9 @@ void cmd_context(const std::string& file, int argc, char** argv) {
                 throw SmartWaveError(ErrorCode::UsageError, "expected one --around count", usage);
             }
             around = decimal_number(argv[++i]);
+        } else if (arg == "--phase") {
+            if (before || ++i == argc) throw SmartWaveError(ErrorCode::UsageError, "expected one --phase value", usage);
+            before = parse_phase(argv[i]);
         } else if (arg == "--compact") {
             compact = true;
         } else if (arg.empty() || arg.starts_with("--")) {
@@ -404,6 +406,7 @@ void cmd_context(const std::string& file, int argc, char** argv) {
     }
 
     const auto waveform = parse_waveform(file, selectors);
+    const auto time = query_time(waveform, argv[3]);
     if (time < waveform.start_time() || time > waveform.end_time()) {
         throw SmartWaveError(ErrorCode::UsageError, "tick outside the trace: " + std::to_string(time),
             "Use ticks in [" + std::to_string(waveform.start_time()) + ", " +
@@ -414,12 +417,12 @@ void cmd_context(const std::string& file, int argc, char** argv) {
     print_json_string_field("timescale", waveform.timescale());
     print_json_u64_field("start_time", waveform.start_time());
     print_json_u64_field("end_time", waveform.end_time());
+    if (before) print_json_string_field("phase", *before ? "before" : "after");
     print_json_u64_field("time", time);
     std::cout << "\"signals\":[";
     for (const auto& signal : waveform.signals()) {
         const auto& changes = waveform.changes_for_symbol(signal.symbol);
-        const auto next = std::upper_bound(changes.begin(), changes.end(), time,
-            [](std::uint64_t t, const Change& change) { return t < change.time; });
+        const auto next = next_event(changes, time, before.value_or(false));
         const auto after = static_cast<std::size_t>(next - changes.begin());
         const auto current = after ? after - 1 : 0;
         const auto begin = current - std::min(current, radius);
@@ -447,49 +450,41 @@ void cmd_context(const std::string& file, int argc, char** argv) {
     std::cout << "]}\n";
 }
 
-void cmd_sample(const std::string& file, int argc, char** argv) {
-    constexpr auto usage = "Example: smartwave trace.fst sample clk valid ready data --begin 10 --end 50 --limit 8";
-    std::vector<std::string> selectors;
-    std::string edge = "rising";
-    std::uint64_t begin = 0;
-    std::optional<std::uint64_t> end;
-    std::uint64_t limit = 32;
-    bool compact = false;
-    for (int i = 3; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "--compact") {
-            compact = true;
-        } else if (arg == "--edge" || arg == "--begin" || arg == "--end" || arg == "--limit") {
-            if (++i == argc) throw SmartWaveError(ErrorCode::UsageError, "missing value for " + arg, usage);
-            if (arg == "--edge") edge = argv[i];
-            if (arg == "--begin") begin = decimal_number(argv[i]);
-            if (arg == "--end") end = decimal_number(argv[i]);
-            if (arg == "--limit") limit = decimal_number(argv[i]);
-        } else if (arg.empty() || arg.starts_with("--")) {
-            throw SmartWaveError(ErrorCode::UsageError, "invalid sample argument: " + arg, usage);
-        } else {
-            selectors.push_back(arg);
-        }
-    }
-    if (selectors.size() < 2 || limit == 0 || (end && *end < begin)) {
-        throw SmartWaveError(ErrorCode::UsageError,
-            "sample requires a clock, targets, begin <= end and a positive limit", usage);
-    }
-    if (edge != "rising" && edge != "falling" && edge != "any") {
-        throw SmartWaveError(ErrorCode::UsageError, "expected --edge rising, falling or any", usage);
-    }
-    const auto waveform = parse_waveform(file, selectors);
+void cmd_clock(const std::string& file, ClockMode mode, int argc, char** argv) {
+    const auto query = parse_clock_query(mode, argc, argv);
+    const auto waveform = parse_waveform(file, query.selectors);
+    ClockEdges edges(waveform, query);
+    const auto result = mode == ClockMode::Sample ? ClockResult{} : find_window(waveform, query, edges);
     const auto& signals = waveform.signals();
-    if (signals.size() < 2) {
-        throw SmartWaveError(ErrorCode::UsageError, "select a target other than the clock", usage);
-    }
-    const auto& clock = signals.front();
-    const auto& ticks = waveform.changes_for_symbol(clock.symbol);
     std::vector<const std::vector<Change>*> targets;
     std::cout << "{";
     print_json_string_field("timescale", waveform.timescale());
-    print_json_string_field("clock", clock.path);
-    print_json_string_field("edge", edge);
+    print_json_string_field("clock", signals.front().path);
+    print_json_string_field("edge", query.edge);
+    if (mode != ClockMode::Sample || query.before) {
+        print_json_string_field("phase", query.before ? "before" : "after");
+    }
+    if (mode != ClockMode::Sample) print_json_u64_field("cycle_base", query.base);
+    if (edges.release) {
+        print_json_string_field("reset", waveform.resolve_selector(query.reset).path);
+        print_json_string_field("reset_active", query.active_high ? "high" : "low");
+        print_json_u64_field("release_time", *edges.release);
+    }
+    if (mode == ClockMode::Context) {
+        print_json_u64_field("cycle", result.match->start.cycle);
+        print_json_u64_field("time", result.match->start.time);
+    } else if (mode == ClockMode::Find) {
+        if (result.match) {
+            std::cout << "\"match\":{";
+            print_json_u64_field("cycle", result.match->start.cycle);
+            print_json_u64_field("time", result.match->start.time);
+            print_json_u64_field("confirmed_cycle", result.match->confirmed.cycle);
+            print_json_u64_field("confirmed_time", result.match->confirmed.time, false);
+            std::cout << "},";
+        } else {
+            std::cout << "\"match\":null,";
+        }
+    }
     std::cout << "\"signals\":[";
     for (std::size_t i = 1; i < signals.size(); ++i) {
         const auto& signal = signals[i];
@@ -502,28 +497,32 @@ void cmd_sample(const std::string& file, int argc, char** argv) {
     }
     std::cout << "],\"rows\":[";
     std::uint64_t count = 0;
-    bool truncated = false;
-    auto it = std::lower_bound(ticks.begin(), ticks.end(), begin,
-        [](const Change& change, std::uint64_t t) { return change.time < t; });
-    if (it == ticks.begin() && it != ticks.end()) ++it;
-    for (; it != ticks.end() && (!end || it->time <= *end); ++it) {
-        if (!edge_matches(edge, (it - 1)->value, it->value)) continue;
-        if (count == limit) {
-            truncated = true;
-            break;
-        }
+    auto print_row = [&](const ClockEdge& row) {
         if (count++) std::cout << ",";
-        std::cout << "[" << it->time;
+        std::cout << "[";
+        if (mode != ClockMode::Sample) std::cout << row.cycle << ",";
+        std::cout << row.time;
         for (const auto* changes : targets) {
-            const auto next = std::upper_bound(changes->begin(), changes->end(), it->time,
-                [](std::uint64_t t, const Change& change) { return t < change.time; });
+            const auto next = next_event(*changes, row.time, query.before);
             if (next == changes->begin()) {
                 std::cout << ",null";
             } else {
-                std::cout << ",\"" << json_escape(display_value((next - 1)->value, compact)) << "\"";
+                std::cout << ",\"" << json_escape(display_value((next - 1)->value, query.compact)) << "\"";
             }
         }
         std::cout << "]";
+    };
+    bool truncated = false;
+    if (mode == ClockMode::Sample) {
+        while (const auto edge = edges.next()) {
+            if (count == query.limit) {
+                truncated = true;
+                break;
+            }
+            print_row(*edge);
+        }
+    } else {
+        for (const auto& row : result.rows) print_row(row);
     }
     std::cout << "],\"row_count\":" << count
               << ",\"truncated\":" << (truncated ? "true" : "false") << "}\n";
@@ -562,11 +561,15 @@ int run_cli(int argc, char** argv) {
         }
 
         if (command == "context") {
-            cmd_context(file, argc, argv);
+            if (argc > 3 && std::string_view(argv[3]).starts_with("--")) {
+                cmd_clock(file, ClockMode::Context, argc, argv);
+            } else {
+                cmd_context(file, argc, argv);
+            }
             return 0;
         }
-        if (command == "sample") {
-            cmd_sample(file, argc, argv);
+        if (command == "sample" || command == "find") {
+            cmd_clock(file, command == "sample" ? ClockMode::Sample : ClockMode::Find, argc, argv);
             return 0;
         }
 
@@ -582,47 +585,47 @@ int run_cli(int argc, char** argv) {
                     "value-at requires <signal.path> <time>",
                     "Example: smartwave file.vcd value-at tb.state 100");
             }
-            cmd_value_at(waveform, argv[3], parse_time_arg(argv[4]));
+            cmd_value_at(waveform, argv[3], query_time(waveform, argv[4], true));
         } else if (command == "snapshot") {
             if (argc < 4) {
                 throw SmartWaveError(ErrorCode::UsageError,
                     "snapshot requires <time>",
                     "Example: smartwave file.vcd snapshot 100");
             }
-            cmd_snapshot(waveform, parse_time_arg(argv[3]));
+            cmd_snapshot(waveform, query_time(waveform, argv[3], true));
         } else if (command == "changes") {
             if (argc < 4) {
                 throw SmartWaveError(ErrorCode::UsageError,
                     "changes requires <signal.path> [begin] [end]",
                     "Example: smartwave file.vcd changes tb.state 0 1000");
             }
-            cmd_changes(waveform, argv[3], optional_time_arg(argc, argv, 4), optional_time_arg(argc, argv, 5));
+            cmd_changes(waveform, argv[3], optional_time_arg(waveform, argc, argv, 4), optional_time_arg(waveform, argc, argv, 5));
         } else if (command == "intervals") {
             if (argc < 4) {
                 throw SmartWaveError(ErrorCode::UsageError,
                     "intervals requires <signal.path> [begin] [end]",
                     "Example: smartwave file.vcd intervals tb.state 0 1000");
             }
-            cmd_intervals(waveform, argv[3], optional_time_arg(argc, argv, 4), optional_time_arg(argc, argv, 5));
+            cmd_intervals(waveform, argv[3], optional_time_arg(waveform, argc, argv, 4), optional_time_arg(waveform, argc, argv, 5));
         } else if (command == "intervals-where") {
             if (argc < 5) {
                 throw SmartWaveError(ErrorCode::UsageError,
                     "intervals-where requires <signal.path> <value> [begin] [end]",
                     "Example: smartwave file.vcd intervals-where tb.state 5 0 1000");
             }
-            cmd_intervals_where(waveform, argv[3], argv[4], optional_time_arg(argc, argv, 5), optional_time_arg(argc, argv, 6));
+            cmd_intervals_where(waveform, argv[3], argv[4], optional_time_arg(waveform, argc, argv, 5), optional_time_arg(waveform, argc, argv, 6));
         } else if (command == "first-change-after") {
             if (argc < 5) {
                 throw SmartWaveError(ErrorCode::UsageError,
                     "first-change-after requires <signal.path> <time>",
                     "Example: smartwave file.vcd first-change-after tb.state 100");
             }
-            cmd_first_change_after(waveform, argv[3], parse_time_arg(argv[4]));
+            cmd_first_change_after(waveform, argv[3], query_time(waveform, argv[4], true));
         } else if (command == "changed-between") {
             if (argc < 5) {
                 throw std::runtime_error("changed-between requires <begin> <end>");
             }
-            cmd_changed_between(waveform, parse_time_arg(argv[3]), parse_time_arg(argv[4]));
+            cmd_changed_between(waveform, query_time(waveform, argv[3], true), query_time(waveform, argv[4], true));
         } else if (command == "sql") {
             if (argc < 4) {
                 throw SmartWaveError(ErrorCode::UsageError,
