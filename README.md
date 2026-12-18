@@ -11,7 +11,7 @@ The core idea is simple:
 - SQL handles filtering, sorting, joining, grouping, limiting, and projection.
 - AI tools receive JSON from native commands and read-only SQL.
 
-## Status (v0.1)
+## Status (v0.3.0)
 
 What works today:
 
@@ -188,8 +188,10 @@ optional. The search stops after collecting the requested trailing edges.
   numbering stays fixed. `changed()` can use the edge just before the range.
   With reset alignment, reset or unknown reset levels break runs and
   invalidate the previous sample, including pulses between clock edges.
-- Additional positional signals appear first, followed by condition signals
-  and reset. Names use the same resolution rules as `context`. The search
+- Additional positional signals precede condition signals and reset. If
+  a condition references the sampling clock (for example `valid == prev(clk)`),
+  the clock appears once as the first signal in `signals`, `rows`, `evidence`
+  and the timeline. Names use the same resolution rules as `context`. The search
   sees sampled values only. Add `--timeline` to inspect inter-edge pulses in
   the result window.
 
@@ -265,6 +267,9 @@ Each trace uses its own first matching edge or first reset release. Alignment
 is by edge number, so different periods and timestamps alone do not count as
 differences. Check that both runs count cycles from the same logical event.
 
+A local trace named `diff` still supports file-first commands such as
+`smartwave diff info`. Comparisons use `--signals` after the two input paths.
+
 - VCD and FST may be mixed. Select a one-bit clock and matching-width logic
   signals. Each selector resolves independently. Check both paths in
   `signals`. Only explicitly requested targets are compared.
@@ -301,11 +306,13 @@ The counts refer to distinct VCD symbols or FST handles. Debug messages
 stay out of JSON output. Unset `SMARTWAVE_CACHE_DIR` to disable caching.
 
 `context`, `sample`, `find` and both inputs to `diff` share cached events
-per source file and signal. Each query checks selectors against the full
-signal catalog, so a unique suffix and a full path can share data while
-ambiguous names still fail. A full hit skips the event stream. On a partial
-hit, SmartWave scans the VCD data once or requests only the missing FST
-handles. SQL and commands that load the full trace share a separate entry.
+per source file and signal (`.swc`). Small index files (`.swi`) remember
+validated selectors and their exact paths. A full hit skips both the signal
+catalog and the event stream (`catalog=cached`). A new suffix requires a
+check against the full source catalog (`catalog=source`) so ambiguous names
+still fail. Existing events remain reusable. Missing events require one
+VCD scan or a read of the missing FST handles. SQL and commands that load
+the full trace share a separate entry.
 
 The first query pays the write cost. Cache files contain waveform data and
 may be much larger than a compressed FST. Entries over 256 MiB are skipped.

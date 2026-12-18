@@ -26,7 +26,7 @@ namespace {
 
 void print_usage() {
     std::cout
-        << "SmartWave 0.1.0\n"
+        << "SmartWave " << SMARTWAVE_VERSION << "\n"
         << "\n"
         << "Usage:\n"
         << "  smartwave <file.vcd> info\n"
@@ -360,9 +360,7 @@ void cmd_changed_between(const Waveform& waveform, std::uint64_t begin, std::uin
 
 Waveform parse_waveform(const std::filesystem::path& file, const std::vector<std::string>& selectors = {}) {
     WaveformCache cache(file);
-    if (selectors.empty()) {
-        if (auto cached = cache.load()) return std::move(*cached);
-    }
+    if (auto cached = cache.load(selectors)) return std::move(*cached);
     auto ext = file.extension().string();
     for (auto& ch : ext) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
@@ -545,10 +543,10 @@ void cmd_clock(const std::string& file, ClockMode mode, int argc, char** argv) {
         }
     }
     std::cout << "\"signals\":[";
-    for (std::size_t i = 1; i < signals.size(); ++i) {
+    for (std::size_t i = result.include_clock ? 0 : 1; i < signals.size(); ++i) {
         const auto& signal = signals[i];
+        if (!targets.empty()) std::cout << ",";
         targets.push_back(&waveform.changes_for_symbol(signal.symbol));
-        if (i > 1) std::cout << ",";
         std::cout << "{";
         print_json_string_field("path", signal.path);
         print_json_u64_field("width", signal.width, false);
@@ -711,8 +709,21 @@ int run_cli(int argc, char** argv) {
 
         const std::string file = argv[1];
         if (file == "diff") {
-            cmd_diff(argc, argv);
-            return 0;
+            // Keep malformed comparisons in the diff parser even without --signals.
+            // Only file-first find and context also accept --clock.
+            std::error_code ec;
+            const std::string_view command = argc > 2 ? argv[2] : "";
+            const auto has_option = [&](std::string_view option) {
+                return argc > 4 && std::find(argv + 4, argv + argc, option) != argv + argc;
+            };
+            const bool no_arguments = command == "info" || command == "list" ||
+                command == "schema" || command == "--schema";
+            const bool comparison = (no_arguments && argc > 3) || has_option("--signals") ||
+                (command != "find" && command != "context" && has_option("--clock"));
+            if (comparison || !std::filesystem::is_regular_file(file, ec)) {
+                cmd_diff(argc, argv);
+                return 0;
+            }
         }
         if (argc < 3) {
             print_usage();

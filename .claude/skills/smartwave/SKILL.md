@@ -52,7 +52,9 @@ disabled by default. Follow-ups can reorder or drop signals, switch between
 full paths and unique suffixes, and add signals as the hypothesis evolves.
 Group new signals in one query when possible because any missing signal
 requires another scan of the VCD. FST reads only the missing handles.
-Set `SMARTWAVE_CACHE_DEBUG=1` to see reuse counts on stderr.
+Set `SMARTWAVE_CACHE_DEBUG=1` to see reuse counts on stderr. A full hit
+shows `catalog=cached`. A new suffix needs a source catalog check even if
+the full path has been cached.
 
 Use physical times such as `20ns` or `0.25us` directly in native commands.
 They must land on exact ticks. JSON output and SQL use raw ticks. Use
@@ -76,6 +78,8 @@ smartwave trace.fst find --clock clk --where 'actual != prev(expected, 2)'
   A coincident clock edge counts only in the after phase. Later resets
   interrupt runs and changes while cycle numbers continue.
 - Cycle context and find rows are `[cycle,tick,values...]` in `signals` order.
+  If a find condition references the clock, its value is the first signal
+  column in both `rows` and `evidence`.
   The default window includes two edges on each side. For a run, report both
   `match.time` (start) and `match.confirmed_time` (center of the window).
   `match:null` means no sampled match within the bounds. Use cycle context

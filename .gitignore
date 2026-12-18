@@ -1,6 +1,7 @@
 build/
 .cache/
 smartwave-*.swc
+smartwave-*.swi
 compile_commands.json
 # Local waveform and benchmark artifacts.
 tests/generated/

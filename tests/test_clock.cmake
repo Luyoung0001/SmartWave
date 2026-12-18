@@ -119,3 +119,15 @@ check(0 [=["path":"tb.data","from":"00000000","to":"00010001"]=] basic.vcd ${mix
 check(0 "${response}" fst/basic.fst ${mixed})
 check(1 USAGE_ERROR basic.vcd ${mixed} --timeline)
 check(1 USAGE_ERROR basic.vcd sample clk state --timeline)
+
+# When the sampling clock participates in a predicate it is also an evidence column.
+set(clock_operand find --clock clk --edge any --around-cycles 0 --timeline)
+check(0 [=["signals":[{"path":"tb.clk","width":1},{"path":"tb.valid","width":1}],"rows":[[1,10,"0","1"]],"row_count":1,"truncated":false,"evidence":[[0,5,"1","0"],[1,10,"0","1"]]]=]
+    basic.vcd ${clock_operand} --where "valid == prev(clk)")
+check(0 "${response}" fst/basic.fst ${clock_operand} --where "prev(tb.clk) == valid")
+check(0 [=["changes":[{"path":"tb.clk","from":"1","to":"0"},{"path":"tb.valid","from":"0","to":"1"}]]=]
+    basic.vcd ${clock_operand} --where "valid == prev(tb.clk) && fell(clk)")
+check(0 [=["evidence":[[0,5,"0","0"],[1,10,"1","0"]]]=]
+    basic.vcd ${clock_operand} --where "prev(clk) == valid" --phase before)
+check(0 [=["signals":[{"path":"tb.clk","width":1}],"rows":[[1,10,"0"]]]=]
+    basic.vcd ${clock_operand} --where "fell(clk)")

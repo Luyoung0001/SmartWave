@@ -116,15 +116,14 @@ struct BoundCondition {
     const Value* previous = nullptr;
     std::uint64_t stable_count = 0;
 
-    BoundCondition(const Waveform& waveform, const Condition& term, const Signal& signal)
+    BoundCondition(const Waveform& waveform, const Condition& term, const Signal& signal, const Signal* other)
         : condition(term), left(waveform.changes_for_symbol(signal.symbol)) {
         if ((term.test == Test::Rose || term.test == Test::Fell) && signal.width != 1) {
             usage("rose() and fell() require a one-bit signal: " + signal.path);
         }
-        if (term.right) {
-            const auto& other = logic_signal(waveform, *term.right);
-            if (signal.width != other.width) usage("signal width mismatch: " + signal.path + " and " + other.path);
-            right.emplace(waveform.changes_for_symbol(other.symbol));
+        if (other) {
+            if (signal.width != other->width) usage("signal width mismatch: " + signal.path + " and " + other->path);
+            right.emplace(waveform.changes_for_symbol(other->symbol));
         }
     }
 
@@ -259,7 +258,7 @@ ClockQuery parse_clock_query(ClockMode mode, int argc, char** argv) {
         select(condition.left.selector);
         if (condition.right) select(condition.right->selector);
     }
-    if (query.selectors.size() < 2) usage("select a clock and at least one target signal");
+    if (!find && query.selectors.size() < 2) usage("select a clock and at least one target signal");
     if (!query.reset.empty()) query.selectors.push_back(query.reset);
     return query;
 }
@@ -269,7 +268,7 @@ ClockEdges::ClockEdges(const Waveform& waveform, const ClockQuery& query)
       ticks_(waveform.changes_for_symbol(waveform.signals().front().symbol)), query_(query),
       end_(query.end ? query_time(waveform, *query.end) : std::numeric_limits<std::uint64_t>::max()),
       cycle_(query.base) {
-    if (waveform.signals().size() < 2) usage("select a target other than the clock");
+    if (query.mode != ClockMode::Find && waveform.signals().size() < 2) usage("select a target other than the clock");
     if (begin > end_) usage("expected --begin <= --end");
     if (!query.reset.empty()) {
         const auto& signal = waveform.resolve_selector(query.reset);
@@ -307,7 +306,10 @@ ClockResult find_window(const Waveform& waveform, const ClockQuery& query, Clock
     std::vector<BoundCondition> conditions;
     std::vector<std::uint64_t> delays;
     for (const auto& condition : query.conditions) {
-        conditions.emplace_back(waveform, condition, logic_signal(waveform, condition.left));
+        const auto& left = logic_signal(waveform, condition.left);
+        const auto* right = condition.right ? &logic_signal(waveform, *condition.right) : nullptr;
+        if (left.id == 0 || (right && right->id == 0)) result.include_clock = true;
+        conditions.emplace_back(waveform, condition, left, right);
         if (condition.left.delay) delays.push_back(condition.left.delay);
         if (condition.right && condition.right->delay) delays.push_back(condition.right->delay);
     }
@@ -396,7 +398,7 @@ void visit_timeline(const Waveform& waveform, const ClockQuery& query, const Clo
     };
     std::priority_queue<Cursor, std::vector<Cursor>, decltype(later)> pending(later);
     for (const auto& signal : waveform.signals()) {
-        if (signal.id == 0) continue;
+        if (signal.id == 0 && !result.include_clock) continue;
         const auto& changes = waveform.changes_for_symbol(signal.symbol);
         // Include the interval leading into the first displayed sample, even at radius zero.
         const auto first = result.previous_edge_time

@@ -12,17 +12,26 @@
 #include <iostream>
 #include <new>
 #include <string_view>
+#include <unordered_set>
 
 namespace smartwave {
 namespace {
 
 // Local, native-endian format. Bump the version if either parsing or storage changes.
 constexpr std::string_view version = "smartwave-3";
+constexpr std::string_view selector_prefix = "selector:";
 constexpr std::size_t max_entry_size = 256ULL * 1024 * 1024;
 constexpr std::size_t event_header = sizeof(std::uint64_t) + sizeof(std::uint8_t) + sizeof(std::uint32_t);
 
 void trace(const char* status) {
     if (std::getenv("SMARTWAVE_CACHE_DEBUG")) std::cerr << "smartwave cache: " << status << '\n';
+}
+
+void trace_selection(std::size_t hits, std::size_t missing, bool cached_catalog) {
+    if (!std::getenv("SMARTWAVE_CACHE_DEBUG")) return;
+    const char* status = !missing ? "hit" : hits ? "partial miss" : "miss";
+    std::cerr << "smartwave cache: " << status << " reused=" << hits << " parsed=" << missing
+              << " catalog=" << (cached_catalog ? "cached" : "source") << '\n';
 }
 
 std::string source_stamp(const std::filesystem::path& source) {
@@ -126,33 +135,70 @@ std::string WaveformCache::signal_identity(const Signal& signal) const {
     return identity_ + '\0' + std::to_string(signal.width) + '\0' + signal.symbol;
 }
 
+std::string WaveformCache::selector_identity(const std::string& selector) const {
+    return std::string(selector_prefix) + identity_ + '\0' + selector;
+}
+
 std::filesystem::path WaveformCache::entry_path(const std::string& identity) const {
     // Hash only for the filename. Compare the full identity before using the data.
     std::uint64_t hash = 14695981039346656037ULL;
     for (unsigned char ch : identity) hash = (hash ^ ch) * 1099511628211ULL;
-    return directory_ / ("smartwave-" + std::to_string(hash) + ".swc");
+    const auto suffix = identity.starts_with(selector_prefix) ? ".swi" : ".swc";
+    return directory_ / ("smartwave-" + std::to_string(hash) + suffix);
 }
 
 bool WaveformCache::unchanged() const {
     return directory_.empty() || source_stamp(source_) == stamp_;
 }
 
-std::optional<Waveform> WaveformCache::load() const {
+std::optional<Waveform> WaveformCache::load(const std::vector<std::string>& selectors) {
     if (directory_.empty()) return std::nullopt;
-    auto cached = read_entry(identity_);
-    if (!unchanged()) return std::nullopt;
-    trace(cached ? "hit" : "miss");
-    return cached;
+    if (selectors.empty()) {
+        auto cached = read_entry(identity_);
+        if (!unchanged()) return std::nullopt;
+        trace(cached ? "hit" : "miss");
+        return cached;
+    }
+
+    // Only trust spellings previously resolved against this exact source revision.
+    // Resolving a new suffix against the cached subset could hide an ambiguity.
+    Waveform selected;
+    for (const auto& selector : selectors) {
+        auto index = read_entry(selector_identity(selector));
+        if (!index || index->signals().size() != 1) {
+            unresolved_.push_back(selector);
+            continue;
+        }
+        const auto& signal = index->signals().front();
+        if (!selected.find_signal(signal.path)) selected.add_signal(signal);
+        if (index->has_timescale()) selected.set_timescale(index->timescale());
+    }
+    if (!unresolved_.empty()) return std::nullopt;
+
+    std::size_t hits = 0;
+    const auto pending = selected.pending_signals([&](Waveform& wave, const Signal& signal) {
+        if (!load_signal(wave, signal)) return false;
+        ++hits;
+        return true;
+    });
+    if (!pending.empty() || !unchanged()) return std::nullopt;
+    trace_selection(hits, 0, true);
+    return selected;
 }
 
 bool WaveformCache::restore(Waveform& waveform, const Signal& signal) {
     if (directory_.empty()) return false;
-    auto cached = read_entry(signal_identity(signal), &signal);
-    if (!cached) {
+    if (!load_signal(waveform, signal)) {
         missing_.push_back(signal.id);
         return false;
     }
     ++hits_;
+    return true;
+}
+
+bool WaveformCache::load_signal(Waveform& waveform, const Signal& signal) const {
+    auto cached = read_entry(signal_identity(signal), &signal);
+    if (!cached) return false;
     waveform.note_time(cached->start_time());
     waveform.note_time(cached->end_time());
     waveform.change_count_ += cached->change_count();
@@ -228,16 +274,34 @@ void WaveformCache::save(const Waveform& waveform) const {
         write_entry(identity_, waveform, signals);
         return;
     }
-    if (std::getenv("SMARTWAVE_CACHE_DEBUG")) {
-        const char* status = missing_.empty() ? "hit" : hits_ ? "partial miss" : "miss";
-        std::cerr << "smartwave cache: " << status << " reused=" << hits_ << " parsed=" << missing_.size() << '\n';
-    }
+    trace_selection(hits_, missing_.size(), false);
+    // An oversized signal should never send every follow-up through a failed fast path.
+    std::unordered_set<std::string_view> unavailable;
     for (auto id : missing_) {
-        write_entry(signal_identity(signals[id]), waveform, signals.subspan(id, 1));
+        if (!write_entry(signal_identity(signals[id]), waveform, signals.subspan(id, 1))) {
+            unavailable.insert(signals[id].symbol);
+        }
+    }
+
+    // A successful lookup proves the exact path as well, but no shorter suffix.
+    // Reuse the checked entry format with just one declaration and no events.
+    std::unordered_set<std::string_view> written;
+    for (const auto& selector : unresolved_) {
+        if (!written.insert(selector).second) continue;
+        const auto& signal = waveform.resolve_selector(selector);
+        if (unavailable.contains(signal.symbol)) continue;
+        Waveform index;
+        if (waveform.has_timescale()) index.set_timescale(waveform.timescale());
+        index.add_signal(signal);
+        write_entry(selector_identity(selector), index, index.signals());
+        if (written.insert(signal.path).second) {
+            const auto key = selector_identity(signal.path);
+            if (!read_entry(key)) write_entry(key, index, index.signals());
+        }
     }
 }
 
-void WaveformCache::write_entry(const std::string& identity, const Waveform& waveform,
+bool WaveformCache::write_entry(const std::string& identity, const Waveform& waveform,
                                 std::span<const Signal> signals) const {
     // Avoid growing a second copy of a large trace only to discard it at the cap.
     // Checksum, three length-prefixed strings, two timestamps and a signal count.
@@ -252,7 +316,7 @@ void WaveformCache::write_entry(const std::string& identity, const Waveform& wav
         }
         if (estimate > max_entry_size) {
             trace("skipped (entry too large)");
-            return;
+            return false;
         }
     }
     Writer output;
@@ -284,14 +348,19 @@ void WaveformCache::write_entry(const std::string& identity, const Waveform& wav
         }
     } catch (const InvalidEntry&) {
         trace("skipped (entry too large)");
-        return;
+        return false;
     } catch (const std::bad_alloc&) {
         trace("skipped (insufficient memory for cache)");
-        return;
+        return false;
     }
     const auto crc = checksum(std::string_view(output.bytes).substr(4));
     std::memcpy(output.bytes.data(), &crc, sizeof(crc));
-    trace(publish(entry_path(identity), output.bytes) ? "stored" : "write failed");
+    if (!publish(entry_path(identity), output.bytes)) {
+        trace("write failed");
+        return false;
+    }
+    if (!identity.starts_with(selector_prefix)) trace("stored");
+    return true;
 }
 
 } // namespace smartwave

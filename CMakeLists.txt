@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 
 project(SmartWave
-    VERSION 0.1.0
+    VERSION 0.3.0
     LANGUAGES C CXX
 )
 
@@ -120,6 +120,8 @@ target_link_libraries(smartwave_cli
         smartwave_core
 )
 
+target_compile_definitions(smartwave_cli PRIVATE SMARTWAVE_VERSION="${PROJECT_VERSION}")
+
 target_compile_options(smartwave_cli
     PRIVATE
         -Wall
@@ -176,6 +178,10 @@ install(DIRECTORY .claude/skills/smartwave
 )
 
 enable_testing()
+
+add_test(NAME cli_help_version COMMAND smartwave --help)
+string(REPLACE "." "[.]" version_pattern "${PROJECT_VERSION}")
+set_tests_properties(cli_help_version PROPERTIES PASS_REGULAR_EXPRESSION "^SmartWave ${version_pattern}\n")
 
 add_test(
     NAME cli_context

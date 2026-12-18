@@ -80,6 +80,7 @@ struct ClockMatch {
 };
 
 struct ClockResult {
+    bool include_clock = false;
     std::optional<ClockMatch> match;
     std::optional<std::uint64_t> previous_edge_time;
     std::deque<ClockEdge> rows;
